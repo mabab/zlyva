@@ -108,20 +108,20 @@ project that made this way of watching popular, and Zlyva copies its API on purp
 
 ### Measured
 
-One 700 MB film, 12 random seeks and ten seconds of playback, in a Linux container on arm64, one run of each. "Seek" is the median time to the first byte after a jump.
+One 700 MB film, 12 random seeks and ten seconds of playback, in a Linux container on arm64, the median of three runs. "Seek" is the median time to the first byte after a jump.
 
-| Swarm | Cache | Server | Start | Seek | 2 MB after seek | Memory, after / peak | CPU |
-|---|---|---|---|---|---|---|---|
-| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | Zlyva | 0.61 s | 0.05 s | 0.33 s | 104 / 104 MB | 3.2 s |
-| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | TorrServer | 0.62 s | 0.42 s | 0.81 s | 52 / 140 MB | 2.4 s |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | Zlyva | 1.06 s | 0.14 s | 0.75 s | 103 / 104 MB | 5.0 s |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | TorrServer | 1.29 s | 0.54 s | 1.13 s | 53 / 147 MB | 2.2 s |
-| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | Zlyva | 0.57 s | 0.05 s | 0.29 s | 69 / 72 MB | 3.2 s |
-| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | TorrServer | 0.55 s | 0.56 s | 0.80 s | 40 / 67 MB | 2.7 s |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | Zlyva | 1.09 s | 0.13 s | 0.74 s | 71 / 72 MB | 5.1 s |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | TorrServer | 1.92 s | 1.00 s | 2.23 s | 25 / 66 MB | 3.0 s |
+| Swarm | Cache | Server | Start | Seek | 2 MB after seek | Memory, after / peak | CPU | Downloaded |
+|---|---|---|---|---|---|---|---|---|
+| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | Zlyva | 0.57 s | 0.05 s | 0.31 s | 103 / 104 MB | 3.0 s | 188 MB |
+| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | TorrServer | 0.58 s | 0.46 s | 0.79 s | 51 / 149 MB | 2.2 s | 161 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | Zlyva | 1.05 s | 0.13 s | 0.74 s | 104 / 104 MB | 4.4 s | 178 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | TorrServer | 1.82 s | 0.69 s | 1.67 s | 45 / 141 MB | 2.4 s | 101 MB |
+| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | Zlyva | 0.57 s | 0.05 s | 0.32 s | 71 / 72 MB | 3.1 s | 157 MB |
+| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | TorrServer | 0.60 s | 0.39 s | 0.76 s | 40 / 67 MB | 2.5 s | 161 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | Zlyva | 1.11 s | 0.14 s | 0.72 s | 71 / 72 MB | 4.8 s | 153 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | TorrServer | 2.90 s | 1.63 s | 4.05 s | 27 / 66 MB | 2.9 s | 97 MB |
 
-Seeking is where the difference is. Memory is not on Zlyva's side: it holds the budget it was given, 104 MB in memory mode and about 70 MB with a disk cache, while TorrServer sits lower between bursts. Zlyva also spends more CPU, and downloads more in the same time.
+Seeking is where the difference is. TorrServer's numbers on the slow swarm also vary between runs (seek 0.7 to 1.7 s), while Zlyva's stay within a few percent. Memory is not all on Zlyva's side: it holds the budget it was given, 104 MB in memory mode and about 70 MB with a disk cache, while TorrServer drops what it no longer reads and sits lower between bursts, with a higher peak in memory mode. Zlyva also spends more CPU time because it downloads more in the same test; per megabyte downloaded the two are close on the slow swarm, and on the fast one TorrServer needs up to about a fifth less.
 
 `harness/bench.py` runs both servers against the same synthetic swarm, so you can repeat it. These
 are not public torrents: the peers never choke or leave.
