@@ -1,0 +1,25 @@
+[package]
+name = "zlyva-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zlyva"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["multipart"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+futures-util = "0.3.34"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "fs", "io-util", "process"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt", "std"] }
+url = "2.5.9"
+zlyva-engine = { version = "0.1.0", path = "../engine" }
+zlyva-media = { version = "0.1.0", path = "../media" }

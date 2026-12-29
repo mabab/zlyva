@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0e13">
+  <title>Злива</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="#/"><img src="/favicon.svg" alt="" width="30" height="30"><span>Злива</span></a>
+    <form id="add" class="add" autocomplete="off">
+      <input id="link" type="text" placeholder="Magnet, хеш або адреса .torrent" aria-label="Посилання на торент">
+      <button type="submit" class="primary">Додати</button>
+      <button type="button" id="pick" title="Вибрати .torrent файл">Файл</button>
+      <input id="file" type="file" accept=".torrent" multiple hidden>
+    </form>
+    <a class="nav" href="#/settings">Налаштування</a>
+  </header>
+  <main id="view" tabindex="-1"></main>
+  <div id="drop" class="drop" hidden><div>Відпустіть .torrent файл</div></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

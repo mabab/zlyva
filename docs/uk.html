@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Злива: дивитися торент, поки він завантажується</title>
+<meta name="description" content="Сервер потокового перегляду з API TorrServer: один статичний бінарник із власним BitTorrent-рушієм на Rust.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="uk.html"><img src="favicon.svg" alt="" width="30" height="30">Злива</a>
+  <nav><a href="index.html" lang="en" hreflang="en">In English</a><a href="https://github.com/mabab/zlyva">GitHub</a></nav>
+</header>
+<main>
+  <section class="hero">
+    <h1>Дивіться, не чекаючи кінця завантаження</h1>
+    <p class="lead">Злива показує фільм із торента, поки той ще надходить. API таке саме, як у TorrServer, тож застосунок на телевізорі працює далі. Один статичний бінарник на 5–6 МБ, написаний на Rust.</p>
+    <p class="actions"><a class="button primary" href="https://github.com/mabab/zlyva/releases/latest">Завантажити</a><a class="button" href="https://github.com/mabab/zlyva">Код</a></p>
+    <img class="shot" src="img/player.png" alt="Плеєр із субтитрами" width="2560" height="1600">
+  </section>
+
+  <section class="demo">
+    <h2>Перемотали — і завантаження пішло слідом</h2>
+    <p>Клацніть будь-де на лінії. Уже непотрібні запити скасовуються, і піри беруться за нове місце.</p>
+    <div id="line" tabindex="0" role="slider" aria-label="Позиція у фільмі" aria-valuemin="0" aria-valuemax="100" aria-valuenow="18"></div>
+    <p class="note">Це ілюстрація, а не живий торент.</p>
+    <div class="traits"><article><h3>Збирається з крапель</h3><p>Блоки надходять від багатьох пірів одразу, по TCP і uTP. Шматок, потрібний плеєру наступним, дістається тому, хто принесе його першим.</p></article><article><h3>Ллється туди, куди треба</h3><p>Перемотка переносить усе завантаження на нове місце. Байти йдуть у плеєр щойно прийшли, а шматок із хибним хешем обриває відповідь.</p></article><article><h3>Не застоюється</h3><p>Один бюджет памʼяті на все. Переглянуте витікає першим. З кешем на диску читає далеко наперед на диск, а памʼяті бере не більше свого бюджету.</p></article></div>
+  </section>
+
+  <section>
+    <h2>Плеєр у браузері</h2>
+    <p>MKV перепаковується, а не перекодується, тож картинка оригінальна. Субтитри, звукові доріжки, наступна серія, продовження з місця зупинки.</p>
+    <div class="shots">
+      <img class="shot" src="img/library.png" alt="Бібліотека доданих торентів" loading="lazy">
+      <img class="shot" src="img/film.png" alt="Сторінка фільму з файлом і звуковими доріжками" loading="lazy">
+    </div>
+    <div class="phones">
+      <img class="shot" src="img/phone-library.png" alt="Бібліотека на телефоні" loading="lazy">
+      <img class="shot" src="img/phone-series.png" alt="Серіал на телефоні" loading="lazy">
+    </div>
+  </section>
+
+  <section>
+    <h2>Встановлення</h2>
+    <p>Linux із systemd. Інсталятор створює окремого користувача та службу з обмеженими правами.</p>
+    <pre><code>arch=x86_64   # aarch64, armv7
+base=https://github.com/mabab/zlyva/releases/latest/download
+curl -fsSLO &quot;$base/zlyva-linux-$arch&quot; -fsSLO &quot;$base/install.sh&quot; -fsSLO &quot;$base/SHA256SUMS&quot;
+sha256sum -c --ignore-missing SHA256SUMS
+sudo sh install.sh --auth tv:придумайте-пароль</code></pre>
+    <p><a class="text" href="https://github.com/mabab/zlyva/blob/main/README.uk.md">Docker, збірка з коду та всі параметри — у README.</a></p>
+  </section>
+
+  <section>
+    <h2>Порівняння з TorrServer</h2>
+    <p>TorrServer зробив такий перегляд популярним, і Злива навмисно повторює його API. Звірено з його кодом на коміті 608b05e.</p>
+    <h3>Заміри</h3>
+    <p>Фільм 700 МБ, 12 випадкових перемоток і десять секунд відтворення в Linux-контейнері на arm64, по одному прогону. «Перемотка» — медіанний час до першого байта після стрибка.</p>
+    <div class="scroll"><table class="bench"><thead><tr><th scope="col">Рій</th><th scope="col">Кеш</th><th scope="col">Сервер</th><th scope="col">Старт</th><th scope="col">Перемотка</th><th scope="col">2 МБ після перемотки</th><th scope="col">Памʼять, після / пік</th><th scope="col">CPU</th></tr></thead><tbody><tr class=ours><td>4 піри, 4–1 МБ/с, 40 мс</td><td>96 МБ у памʼяті</td><td>Злива</td><td>0,61 с</td><td>0,05 с</td><td>0,33 с</td><td>104 / 104 МБ</td><td>3,2 с</td></tr><tr><td>4 піри, 4–1 МБ/с, 40 мс</td><td>96 МБ у памʼяті</td><td>TorrServer</td><td>0,62 с</td><td>0,42 с</td><td>0,81 с</td><td>52 / 140 МБ</td><td>2,4 с</td></tr><tr class=ours><td>12 пірів, 1,5–0,1 МБ/с, 120 мс</td><td>96 МБ у памʼяті</td><td>Злива</td><td>1,06 с</td><td>0,14 с</td><td>0,75 с</td><td>103 / 104 МБ</td><td>5,0 с</td></tr><tr><td>12 пірів, 1,5–0,1 МБ/с, 120 мс</td><td>96 МБ у памʼяті</td><td>TorrServer</td><td>1,29 с</td><td>0,54 с</td><td>1,13 с</td><td>53 / 147 МБ</td><td>2,2 с</td></tr><tr class=ours><td>4 піри, 4–1 МБ/с, 40 мс</td><td>384 МБ на диску</td><td>Злива</td><td>0,58 с</td><td>0,05 с</td><td>0,29 с</td><td>103 / 104 МБ</td><td>3,3 с</td></tr><tr><td>4 піри, 4–1 МБ/с, 40 мс</td><td>384 МБ на диску</td><td>TorrServer</td><td>0,65 с</td><td>0,52 с</td><td>0,80 с</td><td>24 / 67 МБ</td><td>2,8 с</td></tr><tr class=ours><td>12 пірів, 1,5–0,1 МБ/с, 120 мс</td><td>384 МБ на диску</td><td>Злива</td><td>1,08 с</td><td>0,14 с</td><td>0,74 с</td><td>103 / 104 МБ</td><td>5,3 с</td></tr><tr><td>12 пірів, 1,5–0,1 МБ/с, 120 мс</td><td>384 МБ на диску</td><td>TorrServer</td><td>1,83 с</td><td>0,72 с</td><td>1,49 с</td><td>26 / 66 МБ</td><td>2,7 с</td></tr></tbody></table></div>
+    <p>Різниця — у перемотці. Памʼять не на боці Зливи: вона стабільно тримає 104 МБ, свій бюджет, а TorrServer між сплесками займає менше, з кешем на диску набагато менше. Злива також витрачає більше процесора й за той самий час завантажує більше.</p>
+    <h3>Поведінка</h3>
+    <div class="scroll"><table>
+      <thead><tr><td></td><th scope="col">Злива</th><th scope="col">TorrServer</th></tr></thead>
+      <tbody><tr><th scope="row">Збереження налаштувань</th><td>застосовуються на ходу</td><td>усі торенти скидаються</td></tr><tr><th scope="row">Сторонні вебсторінки й API</th><td>відмова, якщо не дозволено</td><td>дозволено, зокрема в локальну мережу</td></tr><tr><th scope="row">GET /shutdown</th><td>немає</td><td>відкритий, поки пароль вимкнений</td></tr><tr><th scope="row">Passkey у списку торентів</th><td>приховані</td><td>закодовані в torrs_hash</td></tr><tr><th scope="row">Зʼєднання, відключення в простої</th><td>80, 300 с</td><td>25, 30 с</td></tr><tr><th scope="row">MKV у браузері</th><td>вбудовано</td><td>потрібна збірка з GStreamer</td></tr><tr><th scope="row">Пароль</th><td>типово вимкнений</td><td>типово вимкнений</td></tr></tbody>
+    </table></div>
+    <h3>У чому TorrServer кращий</h3>
+    <p>DLNA, пошук по трекерах, Telegram-бот, FUSE, повне перекодування відео, обкладинки з TMDB, значно більше платформ і роки перевірки в житті. Злива молода: один автор, одна квартира.</p>
+  </section>
+</main>
+<footer>Ліцензія MIT. Користуйтеся для вмісту, який маєте право дивитися.</footer>
+<script src="page.js"></script>
+</body>
+</html>

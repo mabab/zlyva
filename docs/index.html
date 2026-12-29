@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zlyva: watch a torrent while it downloads</title>
+<meta name="description" content="A streaming server with the TorrServer API: one static binary, its own BitTorrent engine in Rust.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><img src="favicon.svg" alt="" width="30" height="30">Zlyva</a>
+  <nav><a href="uk.html" lang="uk" hreflang="uk">Українською</a><a href="https://github.com/mabab/zlyva">GitHub</a></nav>
+</header>
+<main>
+  <section class="hero">
+    <h1>Press play before the download is done</h1>
+    <p class="lead">Zlyva streams a film from a torrent while it is still arriving. It speaks the TorrServer API, so your TV app keeps working. One static binary of 5 to 6 MB, written in Rust.</p>
+    <p class="actions"><a class="button primary" href="https://github.com/mabab/zlyva/releases/latest">Download</a><a class="button" href="https://github.com/mabab/zlyva">Source code</a></p>
+    <img class="shot" src="img/player.png" alt="The player with subtitles" width="2560" height="1600">
+  </section>
+
+  <section class="demo">
+    <h2>Seek, and the download follows</h2>
+    <p>Click anywhere on the line. Requests that no longer matter are cancelled and the peers start on the new place.</p>
+    <div id="line" tabindex="0" role="slider" aria-label="Position in the film" aria-valuemin="0" aria-valuemax="100" aria-valuenow="18"></div>
+    <p class="note">An illustration, not a live torrent.</p>
+    <div class="traits"><article><h3>Gathers from many drops</h3><p>Blocks come from many peers at once, over TCP and uTP. The piece the player needs next goes to whoever will deliver it first.</p></article><article><h3>Pours where you look</h3><p>A seek moves the whole download to the new place. Bytes reach the player as they land, and a piece that fails its hash cuts the response off.</p></article><article><h3>Does not pool</h3><p>One memory budget for everything. What you have watched leaves first. With the disk cache on, it reads far ahead onto disk while memory stays within a fixed budget.</p></article></div>
+  </section>
+
+  <section>
+    <h2>A player in the browser</h2>
+    <p>MKV is repackaged, not transcoded, so the picture is the original one. Subtitles, audio tracks, next episode, resume where you left off. The interface is in Ukrainian.</p>
+    <div class="shots">
+      <img class="shot" src="img/library.png" alt="Library of added torrents" loading="lazy">
+      <img class="shot" src="img/film.png" alt="Page of one film with its file and audio tracks" loading="lazy">
+    </div>
+    <div class="phones">
+      <img class="shot" src="img/phone-library.png" alt="The library on a phone" loading="lazy">
+      <img class="shot" src="img/phone-series.png" alt="A series on a phone" loading="lazy">
+    </div>
+  </section>
+
+  <section>
+    <h2>Install</h2>
+    <p>Linux with systemd. The installer makes a separate user and a sandboxed service.</p>
+    <pre><code>arch=x86_64   # aarch64, armv7
+base=https://github.com/mabab/zlyva/releases/latest/download
+curl -fsSLO &quot;$base/zlyva-linux-$arch&quot; -fsSLO &quot;$base/install.sh&quot; -fsSLO &quot;$base/SHA256SUMS&quot;
+sha256sum -c --ignore-missing SHA256SUMS
+sudo sh install.sh --auth tv:choose-a-password</code></pre>
+    <p><a class="text" href="https://github.com/mabab/zlyva#readme">Docker, building from source and all options are in the README.</a></p>
+  </section>
+
+  <section>
+    <h2>Compared with TorrServer</h2>
+    <p>TorrServer made this way of watching popular, and Zlyva copies its API on purpose. Checked against its source at commit 608b05e.</p>
+    <h3>Measured</h3>
+    <p>One 700 MB film, 12 random seeks and ten seconds of playback, in a Linux container on arm64, one run of each. "Seek" is the median time to the first byte after a jump.</p>
+    <div class="scroll"><table class="bench"><thead><tr><th scope="col">Swarm</th><th scope="col">Cache</th><th scope="col">Server</th><th scope="col">Start</th><th scope="col">Seek</th><th scope="col">2 MB after seek</th><th scope="col">Memory, after / peak</th><th scope="col">CPU</th></tr></thead><tbody><tr class=ours><td>4 peers, 4 to 1 MB/s, 40 ms</td><td>96 MB in memory</td><td>Zlyva</td><td>0.61 s</td><td>0.05 s</td><td>0.33 s</td><td>104 / 104 MB</td><td>3.2 s</td></tr><tr><td>4 peers, 4 to 1 MB/s, 40 ms</td><td>96 MB in memory</td><td>TorrServer</td><td>0.62 s</td><td>0.42 s</td><td>0.81 s</td><td>52 / 140 MB</td><td>2.4 s</td></tr><tr class=ours><td>12 peers, 1.5 to 0.1 MB/s, 120 ms</td><td>96 MB in memory</td><td>Zlyva</td><td>1.06 s</td><td>0.14 s</td><td>0.75 s</td><td>103 / 104 MB</td><td>5.0 s</td></tr><tr><td>12 peers, 1.5 to 0.1 MB/s, 120 ms</td><td>96 MB in memory</td><td>TorrServer</td><td>1.29 s</td><td>0.54 s</td><td>1.13 s</td><td>53 / 147 MB</td><td>2.2 s</td></tr><tr class=ours><td>4 peers, 4 to 1 MB/s, 40 ms</td><td>384 MB on disk</td><td>Zlyva</td><td>0.58 s</td><td>0.05 s</td><td>0.29 s</td><td>103 / 104 MB</td><td>3.3 s</td></tr><tr><td>4 peers, 4 to 1 MB/s, 40 ms</td><td>384 MB on disk</td><td>TorrServer</td><td>0.65 s</td><td>0.52 s</td><td>0.80 s</td><td>24 / 67 MB</td><td>2.8 s</td></tr><tr class=ours><td>12 peers, 1.5 to 0.1 MB/s, 120 ms</td><td>384 MB on disk</td><td>Zlyva</td><td>1.08 s</td><td>0.14 s</td><td>0.74 s</td><td>103 / 104 MB</td><td>5.3 s</td></tr><tr><td>12 peers, 1.5 to 0.1 MB/s, 120 ms</td><td>384 MB on disk</td><td>TorrServer</td><td>1.83 s</td><td>0.72 s</td><td>1.49 s</td><td>26 / 66 MB</td><td>2.7 s</td></tr></tbody></table></div>
+    <p>Seeking is where the difference is. Memory is not on Zlyva's side: it holds a steady 104 MB, the budget it was given, while TorrServer sits lower between bursts, and much lower with a disk cache. Zlyva also spends more CPU, and downloads more in the same time.</p>
+    <h3>Behaviour</h3>
+    <div class="scroll"><table>
+      <thead><tr><td></td><th scope="col">Zlyva</th><th scope="col">TorrServer</th></tr></thead>
+      <tbody><tr><th scope="row">Saving settings</th><td>applies to running torrents</td><td>drops every torrent and reconnects</td></tr><tr><th scope="row">Other web pages calling the API</th><td>refused unless allowed</td><td>allowed, private network included</td></tr><tr><th scope="row">GET /shutdown</th><td>does not exist</td><td>open while the password is off</td></tr><tr><th scope="row">Tracker passkeys in the list</th><td>redacted</td><td>encoded in torrs_hash</td></tr><tr><th scope="row">Connections, idle disconnect</th><td>80, 300 s</td><td>25, 30 s</td></tr><tr><th scope="row">MKV in a browser</th><td>built in</td><td>needs a GStreamer build</td></tr><tr><th scope="row">Password</th><td>off by default</td><td>off by default</td></tr></tbody>
+    </table></div>
+    <h3>Where TorrServer is better</h3>
+    <p>DLNA, tracker search, a Telegram bot, FUSE, full video transcoding, posters from TMDB, many more platforms and years of real use. Zlyva is young: one author, one household.</p>
+  </section>
+</main>
+<footer>MIT license. Use it for content you have the right to watch.</footer>
+<script src="page.js"></script>
+</body>
+</html>

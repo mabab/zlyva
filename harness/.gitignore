@@ -1,0 +1,5 @@
+/anacrolix/seeder
+/.venv/
+/bin/
+__pycache__/
+/media/

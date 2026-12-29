@@ -1,0 +1,9 @@
+/target
+/dist
+*.log
+.DS_Store
+harness/.venv
+harness/bin
+harness/media
+harness/run
+/.claude/

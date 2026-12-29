@@ -1,0 +1,22 @@
+# In place of TorrServer. The service keeps the name `torrserver` and port 8090, so clients that
+# call http://torrserver:8090 need no change. Build the image first:
+#   scripts/build-release.sh && docker build -t zlyva .
+services:
+  torrserver:
+    image: zlyva
+    pull_policy: never
+    container_name: torrserver
+    restart: unless-stopped
+    # 8090 is the HTTP API (keep it off the internet). 52741 takes incoming peers: forward it on
+    # the router, both TCP and UDP (uTP and DHT use UDP).
+    ports: ["8090:8090", "52741:52741/tcp", "52741:52741/udp"]
+    environment:
+      - ZLYVA_PEER_PORT=52741
+      # - ZLYVA_AUTH=user:password
+      # - ZLYVA_ALLOW_HOST=media.lan        # names other than an IP address it is opened by
+    volumes:
+      - ./zlyva:/data                       # list of torrents and settings; owned by 65532
+      - /mnt/media/zlyva:/cache             # disk cache: turn UseDisk on, TorrentsSavePath=/cache
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

@@ -1,0 +1,18 @@
+schema: spec-driven
+
+context: |
+  zlyva («Злива», Ukrainian for downpour) is a self-hosted torrent streaming server (Rust) with TorrServer's API, so
+  that the media services and Android TV apps written for TorrServer work with it unchanged.
+  The name is the design brief: it gathers a film from many drops (pieces from many peers), pours where the viewer
+  looks (a seek moves the whole download at once) and does not pool (watched pieces leave memory first; a lost peer,
+  tracker or disk does not stop the flow).
+  Write artifacts, documentation, code and comments in English.
+  Memory and CPU on a 2 GB Android TV are hard constraints; so is time to the first frame after a seek.
+  Never log or return private-tracker passkeys.
+
+rules:
+  specs:
+    - Every requirement about speed or memory states a number that a test or benchmark in harness/ can check.
+  tasks:
+    - Each task names the command or test that proves it.
+    - Deployment to a live device or server is never a tracked task; list it under "Workflow follow-up".
