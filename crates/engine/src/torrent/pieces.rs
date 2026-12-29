@@ -1,4 +1,4 @@
-//! Streams, the wanted list, the cache budget and the disk tier.
+//! Streams, the wanted list, the cache budget and what goes to disk and comes back.
 
 use super::{Edge, Internal, ReadError, Stream, Torrent};
 use crate::metainfo::Info;
@@ -8,7 +8,6 @@ use crate::wire::{BlockRequest, BLOCK};
 use bytes::Bytes;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,8 +23,6 @@ const MAX_BACK: u64 = 64 << 20;
 const MAX_CHUNK: usize = 1 << 20;
 /// How far ahead of a player pieces are read back from disk.
 const PREFETCH: u64 = 8 << 20;
-/// A piece not read back from disk in this time is fetched from peers instead.
-const DISK_PATIENCE: Duration = Duration::from_secs(5);
 /// A preload that gains nothing for this long is given up.
 const PRELOAD_PATIENCE: Duration = Duration::from_secs(120);
 
@@ -89,7 +86,7 @@ impl Torrent {
             self.edges.push(Edge { from: to - TAIL_BYTES, to, preload: false });
         }
         if self.streams.len() == 1 {
-            self.wake_candidates();
+            self.wake_addresses();
         }
         // A new position is only known at the first read; do not fetch from the start before.
         Ok(to - from)
@@ -343,27 +340,36 @@ impl Torrent {
         (ahead, back)
     }
 
-    /// This torrent's part of the disk tier.
-    fn disk_share(&self) -> u64 {
-        self.shared.config().disk_cache_size / (self.shared.active.load(Ordering::Relaxed) as u64).max(1)
-    }
-
     /// How far past its readers to fetch. With a disk tier every verified piece goes there, so
     /// the window is what the disk allows and memory only holds what is being worked on. A
     /// torrent nobody is reading fills no more than memory.
     fn reach(&self, piece_length: u64) -> u64 {
         let (in_memory, _) = self.ahead_budget(self.allowance(), piece_length);
-        if self.streams.is_empty() || self.disk_dir().is_none() {
+        if self.streams.is_empty() || !self.disk.on() {
             return in_memory;
         }
-        let share = self.disk_share();
+        let share = self.disk.share();
         // The rest is for what was just watched.
         in_memory.max(share.saturating_sub(share / 16 + 2 * piece_length))
+    }
+
+    /// Shortens a preload to what memory holds at once, the pieces of the file's end included.
+    fn fit_preload(&mut self) {
+        let Some(length) = self.store.as_ref().map(|s| s.info().piece_length as u64) else { return };
+        let allowance = self.allowance();
+        let mut preload = self.edges.iter_mut().filter(|e| e.preload);
+        let Some(head) = preload.next() else { return };
+        let tail: u64 = preload.map(|e| (e.to - 1) / length - e.from / length + 1).sum();
+        let room = (allowance / length).saturating_sub(tail).max(1);
+        head.to = head.to.min((head.from / length + room) * length);
     }
 
     pub(super) fn rebuild_wanted(&mut self) {
         if !std::mem::take(&mut self.wanted_stale) {
             return;
+        }
+        if !self.disk.on() {
+            self.fit_preload();
         }
         let Some(store) = &self.store else { return };
         let info = store.info().clone();
@@ -401,7 +407,7 @@ impl Torrent {
         let cursors = self.cursors();
         let mut share = ahead / cursors.len().max(1) as u64;
         let piece_length = info.piece_length as u64;
-        let on_disk_tier = self.disk_dir().is_some();
+        let on_disk_tier = self.disk.on();
         if on_disk_tier {
             // What is on disk can be read back. Memory is needed for the pieces on their way
             // there: holding on to all of it would slow the download to a trickle.
@@ -770,43 +776,12 @@ impl Torrent {
         self.replan();
     }
 
-    // ---- disk tier ----
+    // ---- disk ----
 
-    fn disk_dir(&self) -> Option<PathBuf> {
-        let config = self.shared.config();
-        if config.disk_cache_size == 0 || self.disk_broken {
-            return None;
-        }
-        config.cache_dir.as_ref().map(|d| d.join(self.hash.to_string()))
-    }
-
-    /// Looks for pieces left by an earlier run. Names are piece numbers: nothing from the
-    /// torrent ever becomes a path.
+    /// Looks for pieces left by an earlier run.
     fn scan_disk(&mut self) {
-        let Some(dir) = self.disk_dir() else { return };
         let Some(store) = &self.store else { return };
-        let info = store.info().clone();
-        let done = self.internal_tx.clone();
-        self.shared.disk.submit(0, move || {
-            let Ok(entries) = std::fs::read_dir(&dir) else { return };
-            let mut found = Vec::new();
-            for entry in entries.flatten() {
-                let index = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok());
-                match index {
-                    Some(i)
-                        if i < info.piece_count()
-                            && entry.metadata().is_ok_and(|m| m.len() == info.piece_size(i) as u64) =>
-                    {
-                        found.push(i)
-                    }
-                    _ if crate::disk::piece_file(&entry) => {
-                        let _ = std::fs::remove_file(entry.path());
-                    }
-                    _ => {}
-                }
-            }
-            let _ = done.send(Internal::DiskScanned(found));
-        });
+        self.disk.scan(store.info().clone());
     }
 
     pub(super) fn on_disk_scanned(&mut self, pieces: Vec<u32>) {
@@ -823,20 +798,12 @@ impl Torrent {
 
     /// Forgets disk copies that cannot be had: the tier was switched off, or the disk hangs.
     pub(super) fn check_disk(&mut self, now: Instant) {
-        let off = self.shared.config().cache_dir.is_none();
+        let (off, was_off) = self.disk.switched();
         // Files from before the disk cache was switched off still take up their room.
-        if std::mem::replace(&mut self.disk_off, off) && !off {
+        if was_off && !off {
             self.scan_disk();
         }
-        let mut lost: Vec<u32> = self
-            .loading
-            .iter()
-            .filter(|(_, &since)| now.duration_since(since) > DISK_PATIENCE)
-            .map(|(&p, _)| p)
-            .collect();
-        for piece in &lost {
-            self.loading.remove(piece);
-        }
+        let mut lost = self.disk.overdue(now);
         if let Some(store) = &mut self.store {
             if off {
                 lost.extend(store.saved());
@@ -853,7 +820,7 @@ impl Torrent {
 
     /// Catches up with the disk: writes what was left out and gives up what is over the limit.
     pub(super) fn tend_disk(&mut self) {
-        if self.disk_dir().is_none() {
+        if !self.disk.on() {
             return;
         }
         self.shrink_disk(0);
@@ -861,38 +828,16 @@ impl Torrent {
     }
 
     fn save_to_disk(&mut self, piece: u32, data: Bytes) {
-        let Some(dir) = self.disk_dir() else { return };
-        self.shrink_disk(data.len() as u64);
-        if !self.writing.insert(piece) {
+        if !self.disk.on() {
             return;
         }
-        let done = self.internal_tx.clone();
-        let queued = self.shared.disk.submit(data.len(), move || {
-            let write = || {
-                std::fs::create_dir_all(&dir)?;
-                let temporary = dir.join(format!("{piece}.part"));
-                std::fs::write(&temporary, &data)?;
-                std::fs::rename(&temporary, dir.join(piece.to_string()))
-            };
-            let result: std::io::Result<()> = write();
-            if let Err(e) = &result {
-                tracing::debug!(error = %e, "disk cache write failed");
-            }
-            let _ = done.send(Internal::DiskWritten { piece, ok: result.is_ok() });
-        });
-        if !queued {
-            // The disk is behind: this piece stays in memory only.
-            self.writing.remove(&piece);
-        }
+        self.shrink_disk(data.len() as u64);
+        // If the disk is behind, this piece stays in memory only.
+        self.disk.write(piece, data);
     }
 
     pub(super) fn on_disk_written(&mut self, piece: u32, ok: bool) {
-        self.writing.remove(&piece);
-        if !ok {
-            if !self.disk_broken {
-                self.disk_broken = true;
-                tracing::warn!(torrent = %self.hash, "disk cache is not writable, continuing in memory only");
-            }
+        if !self.disk.written(piece, ok) {
             return;
         }
         // The write may land late: the piece has left memory since and is being fetched again.
@@ -914,7 +859,7 @@ impl Torrent {
 
     /// Writes the pieces the disk had no room for when they arrived, the next to be played first.
     fn save_pending(&mut self) {
-        if self.disk_dir().is_none() {
+        if !self.disk.on() {
             return;
         }
         let Some(store) = &self.store else { return };
@@ -922,7 +867,7 @@ impl Torrent {
         let cursors = self.cursors();
         let mut pending: Vec<(u64, u32)> = store
             .resident()
-            .filter(|&p| store.disk(p) == Disk::None && store.get(p).is_some() && !self.writing.contains(&p))
+            .filter(|&p| store.disk(p) == Disk::None && store.get(p).is_some() && !self.disk.writing(p))
             .map(|p| {
                 let start = p as u64 * piece_length;
                 let distance = cursors.iter().map(|c| start.wrapping_sub(c.position)).min();
@@ -936,87 +881,45 @@ impl Torrent {
             // What a reader is coming to may push older data out. Anything else only fills room
             // that is free, or it would be written back as soon as it had been given up.
             let coming = !cursors.is_empty() && distance < limit;
-            let after = store.disk_bytes() + (self.writing.len() as u64 + 1) * piece_length;
+            let after = store.disk_bytes() + (self.disk.writes_under_way() as u64 + 1) * piece_length;
             if !coming && after > limit {
                 continue;
             }
             let Some(data) = store.get(piece).cloned() else { continue };
             self.save_to_disk(piece, data);
-            if !self.writing.contains(&piece) {
+            if !self.disk.writing(piece) {
                 break;
             }
         }
     }
 
-    /// What this torrent may keep on disk. One that nobody reads keeps only what the others
-    /// leave of the allowance.
     fn disk_limit(&self) -> u64 {
-        if self.counted_active || !self.streams.is_empty() {
-            return self.disk_share();
-        }
-        let others = self.shared.disk_used.load(Ordering::Relaxed).saturating_sub(self.counted_disk);
-        self.shared.config().disk_cache_size.saturating_sub(others)
+        self.disk.limit(self.counted_active || !self.streams.is_empty())
     }
 
-    /// Deletes the oldest pieces on disk so that `incoming` more bytes fit.
+    /// Makes room on disk for `incoming` more bytes.
     fn shrink_disk(&mut self, incoming: u64) {
         let limit = self.disk_limit();
-        let Some(dir) = self.disk_dir() else { return };
         let Some(length) = self.store.as_ref().map(|s| s.info().piece_length as u64) else { return };
         // What the readers are coming to is not what has to go.
         let cursors = self.cursors();
         let reach = self.reach(length) / cursors.len().max(1) as u64;
-        let coming = |piece: u32| {
+        let urgent = &self.urgent;
+        let keep = |piece: u32| {
             let start = piece as u64 * length;
-            cursors.iter().any(|c| start + length > c.position && start < c.position.saturating_add(reach))
+            urgent.contains(&piece)
+                || cursors.iter().any(|c| start + length > c.position && start < c.position.saturating_add(reach))
         };
         let Some(store) = &mut self.store else { return };
-        if store.disk_bytes() + incoming <= limit {
-            return;
-        }
-        let mut saved: Vec<(u64, u32)> = store
-            .saved()
-            .filter(|&p| !coming(p) && !self.urgent.contains(&p))
-            .map(|p| (store.used(p), p))
-            .collect();
-        saved.sort_unstable();
-        let mut removed = Vec::new();
-        for (_, piece) in saved {
-            // Free a few extra so this scan is not repeated for every piece.
-            if store.disk_bytes() + incoming <= limit - limit / 32 {
-                break;
-            }
-            store.set_disk(piece, Disk::None);
-            removed.push(dir.join(piece.to_string()));
-        }
-        self.shared.disk.queue(move || {
-            for path in removed {
-                let _ = std::fs::remove_file(path);
-            }
-        });
+        self.disk.shrink(store, incoming, limit, keep);
     }
 
     fn load_from_disk(&mut self, piece: u32) {
-        // A disk that could not be written to may still be readable.
-        let config = self.shared.config();
-        let dir = config.cache_dir.as_ref().map(|d| d.join(self.hash.to_string()));
         let Some(store) = &mut self.store else { return };
-        if store.disk(piece) == Disk::None || store.get(piece).is_some() || self.loading.contains_key(&piece) {
+        if store.disk(piece) == Disk::None || store.get(piece).is_some() || self.disk.reading(piece) {
             return;
         }
-        let expected = store.info().pieces[piece as usize];
-        let done = self.internal_tx.clone();
-        let queued = dir.is_some_and(|dir| {
-            self.shared.disk.read(move || {
-                let data = std::fs::read(dir.join(piece.to_string()))
-                    .ok()
-                    .filter(|d| sha1_of(d) == expected);
-                let _ = done.send(Internal::DiskLoaded { piece, data });
-            })
-        });
-        if queued {
-            self.loading.insert(piece, Instant::now());
-        } else {
+        if !self.disk.read(piece, store.info().pieces[piece as usize]) {
             // No disk to read from: fetch it from peers.
             store.set_disk(piece, Disk::None);
             self.replan();
@@ -1024,7 +927,7 @@ impl Torrent {
     }
 
     pub(super) fn on_disk_loaded(&mut self, piece: u32, data: Option<Vec<u8>>) {
-        if self.loading.remove(&piece).is_none() {
+        if !self.disk.loaded(piece) {
             return;
         }
         let allowance = self.allowance();
@@ -1061,6 +964,7 @@ mod tests {
     use crate::bencode::{self, Value};
     use crate::session::{Config, Session};
     use crate::torrent::Source;
+    use std::path::PathBuf;
 
     const MB: u64 = 1 << 20;
 
@@ -1282,25 +1186,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_preload_never_asks_for_more_than_memory_holds() {
+        // With no disk to take the rest, pieces pushed out would be fetched again and again.
+        for (piece, ram) in [(4 << 20, 64 * MB), (16 << 20, 64 * MB), (4 << 20, 32 * MB)] {
+            let mut bench = bench("preload", 40, piece, ram, 0).await;
+            bench.torrent.preload(0, 64 * MB);
+            bench.torrent.trim();
+            let (size, _) = bench.torrent.preload_progress();
+            assert!(size > 0 && size <= ram, "{} MB wanted at once in {} MB", size / MB, ram / MB);
+        }
+        // A disk takes what memory cannot.
+        let mut bench = bench("preload-disk", 40, 4 << 20, 32 * MB, 400 * MB).await;
+        bench.torrent.preload(0, 64 * MB);
+        bench.torrent.trim();
+        assert!(bench.torrent.preload_progress().0 > 64 * MB);
+    }
+
+    #[tokio::test]
     async fn a_private_torrent_takes_no_address_found_openly() {
         let mut bench = bench_of(info(4, 1 << 20, true), "private", 64 * MB, 64 * MB).await;
         let found: std::net::SocketAddr = "10.1.2.3:6881".parse().unwrap();
         // An answer that was already on its way when the open sources were cut off.
-        bench.torrent.add_candidates(vec![found], true);
-        assert!(!bench.torrent.candidates.contains_key(&found));
-        bench.torrent.add_candidates(vec![found], false);
-        assert!(bench.torrent.candidates.contains_key(&found));
-    }
-
-    #[tokio::test]
-    async fn open_sources_cannot_point_us_at_system_services() {
-        let mut bench = bench("ports", 4, 1 << 20, 64 * MB, 64 * MB).await;
-        let addr = |a: &str| a.parse::<std::net::SocketAddr>().unwrap();
-        let bad = [addr("10.1.2.3:22"), addr("127.0.0.1:631"), addr("169.254.169.254:6881")];
-        bench.torrent.add_candidates(bad.to_vec(), true);
-        assert!(bench.torrent.candidates.is_empty(), "{:?}", bench.torrent.candidates.keys());
-        bench.torrent.add_candidates(vec![addr("10.1.2.3:6881")], true);
-        assert_eq!(bench.torrent.candidates.len(), 1);
+        bench.torrent.add_addresses(vec![found], true);
+        assert!(!bench.torrent.addresses.contains(found));
+        bench.torrent.add_addresses(vec![found], false);
+        assert!(bench.torrent.addresses.contains(found));
     }
 
     #[tokio::test]

@@ -43,6 +43,12 @@ app without a second runtime.
 Peers, the piece cache, the picker and open readers belong to a single task and talk to it by messages. Network
 I/O, hashing and disk I/O happen elsewhere. This removes the class of deadlocks and map races TorrServer has.
 
+The task's state is split by concern, each part owning its own data and tested without a torrent around it: the
+metadata exchange (who claims what, whom to ask, what a wrong answer costs), the address book (whom to dial, when,
+and whom never), the block senders (who is to blame for a damaged piece), discovery (trackers and DHT) and the disk
+tier (files, reads and writes under way, this torrent's part of the room). The parts decide nothing about each
+other; the torrent passes their answers on.
+
 ### Scheduling
 Every open range is a *cursor*. From the cursors the picker derives an ordered list of wanted pieces: **urgent**
 (the next few MB of each cursor), **edges** (head and tail of a file just opened) and **read-ahead** (up to the cache
@@ -93,12 +99,12 @@ One 700 MB film, 12 random seeks and ten seconds of playback, in a Linux contain
 | 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | TorrServer | 0.62 s | 0.42 s | 0.81 s | 52 / 140 MB | 2.4 s |
 | 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | Zlyva | 1.06 s | 0.14 s | 0.75 s | 103 / 104 MB | 5.0 s |
 | 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | TorrServer | 1.29 s | 0.54 s | 1.13 s | 53 / 147 MB | 2.2 s |
-| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | Zlyva | 0.58 s | 0.05 s | 0.29 s | 103 / 104 MB | 3.3 s |
-| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | TorrServer | 0.65 s | 0.52 s | 0.80 s | 24 / 67 MB | 2.8 s |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | Zlyva | 1.08 s | 0.14 s | 0.74 s | 103 / 104 MB | 5.3 s |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | TorrServer | 1.83 s | 0.72 s | 1.49 s | 26 / 66 MB | 2.7 s |
+| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | Zlyva | 0.57 s | 0.05 s | 0.29 s | 69 / 72 MB | 3.2 s |
+| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | TorrServer | 0.55 s | 0.56 s | 0.80 s | 40 / 67 MB | 2.7 s |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | Zlyva | 1.09 s | 0.13 s | 0.74 s | 71 / 72 MB | 5.1 s |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | TorrServer | 1.92 s | 1.00 s | 2.23 s | 25 / 66 MB | 3.0 s |
 
-Seeking is where the difference is. Memory is not on Zlyva's side: it holds a steady 104 MB, the budget it was given, while TorrServer sits lower between bursts, and much lower with a disk cache. Zlyva also spends more CPU, and downloads more in the same time.
+Seeking is where the difference is. Memory is not on Zlyva's side: it holds the budget it was given, 104 MB in memory mode and about 70 MB with a disk cache, while TorrServer sits lower between bursts. Zlyva also spends more CPU, and downloads more in the same time.
 
 These are synthetic swarms: peers never choke or leave, and the figures say nothing about a particular public
 torrent.

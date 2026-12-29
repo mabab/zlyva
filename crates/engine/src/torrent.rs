@@ -1,8 +1,13 @@
 //! One running torrent. A single task owns its peers, pieces and open streams; everything
 //! else talks to it through messages, so there is no shared state to lock or to race on.
 
+mod addresses;
 mod choke;
+mod discovery;
+mod disk_tier;
+mod metadata;
 mod pieces;
+mod senders;
 mod swarm;
 
 use crate::metainfo::Info;
@@ -13,15 +18,13 @@ use crate::store::Store;
 use crate::InfoHash;
 use bytes::Bytes;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-/// Tracker and DHT peers beyond this are not remembered.
-const MAX_CANDIDATES: usize = 2000;
 const TICK: Duration = Duration::from_millis(250);
 /// A stream that has not read for this long, and is not waiting, is considered idle.
 const STREAM_IDLE: Duration = Duration::from_secs(3);
@@ -171,24 +174,15 @@ pub(crate) struct Torrent {
     info_tx: watch::Sender<Option<Arc<Info>>>,
 
     store: Option<Store>,
-    metadata: swarm::Metadata,
+    metadata: metadata::Exchange,
 
     peers: HashMap<PeerKey, swarm::Peer>,
     next_peer: PeerKey,
-    candidates: HashMap<SocketAddr, swarm::Candidate>,
-    banned: HashSet<IpAddr>,
-    /// Addresses blocks have come from; a block's sender is an index here, so that it outlives
-    /// the connection.
-    senders: Vec<IpAddr>,
-    /// Blocks of pieces that failed their hash with several senders, to be compared with an
-    /// intact copy.
-    suspects: HashMap<u32, Vec<(IpAddr, [u8; 20])>>,
-    trackers: Vec<String>,
+    addresses: addresses::Addresses,
+    senders: senders::Senders,
+    discovery: discovery::Discovery,
+    /// The tasks of the connections.
     background: tokio::task::JoinSet<()>,
-    dht_tasks: Vec<tokio::task::AbortHandle>,
-    /// Announcers for the trackers we added, to be ended if the torrent turns out private.
-    open_trackers: Vec<(String, tokio::task::AbortHandle)>,
-    announced: bool,
 
     requests: Requests,
     streams: BTreeMap<u64, Stream>,
@@ -204,17 +198,9 @@ pub(crate) struct Torrent {
     wanted_stale: bool,
     needs_schedule: bool,
 
-    loading: HashMap<u32, Instant>,
-    writing: HashSet<u32>,
-    disk_broken: bool,
+    disk: disk_tier::DiskTier,
 
     counted_ram: u64,
-    counted_disk: u64,
-    disk_off: bool,
-    metadata_doubted: bool,
-    metadata_source: Option<PeerKey>,
-    /// The metadata size whose attempt was last dropped.
-    metadata_slow: Option<usize>,
     counted_active: bool,
     last_active: Instant,
     last_second: Instant,
@@ -239,6 +225,9 @@ impl Torrent {
         let (internal_tx, internal) = mpsc::unbounded_channel();
         let (peer_events_tx, peer_events) = mpsc::channel(256);
         let now = Instant::now();
+        let disk = disk_tier::DiskTier::new(source.info_hash, shared.clone(), internal_tx.clone());
+        let discovery =
+            discovery::Discovery::new(source.info_hash, shared.clone(), internal_tx.clone(), source.trackers);
         let mut torrent = Torrent {
             hash: source.info_hash,
             name: source.name.unwrap_or_else(|| source.info_hash.to_string()),
@@ -250,18 +239,13 @@ impl Torrent {
             peer_events,
             info_tx,
             store: None,
-            metadata: swarm::Metadata::default(),
+            metadata: metadata::Exchange::default(),
             peers: HashMap::new(),
             next_peer: 1,
-            candidates: HashMap::new(),
-            banned: HashSet::new(),
-            senders: Vec::new(),
-            suspects: HashMap::new(),
-            trackers: Vec::new(),
+            addresses: addresses::Addresses::default(),
+            senders: senders::Senders::default(),
+            discovery,
             background: tokio::task::JoinSet::new(),
-            dht_tasks: Vec::new(),
-            open_trackers: Vec::new(),
-            announced: false,
             requests: Requests::default(),
             streams: BTreeMap::new(),
             ghost: None,
@@ -273,15 +257,8 @@ impl Torrent {
             urgent: HashSet::new(),
             wanted_stale: true,
             needs_schedule: false,
-            loading: HashMap::new(),
-            writing: HashSet::new(),
-            disk_broken: false,
+            disk,
             counted_ram: 0,
-            counted_disk: 0,
-            disk_off: false,
-            metadata_doubted: false,
-            metadata_source: None,
-            metadata_slow: None,
             counted_active: false,
             last_active: now,
             last_second: now,
@@ -295,8 +272,7 @@ impl Torrent {
             pieces_bad: 0,
             stopping: false,
         };
-        torrent.trackers = source.trackers;
-        torrent.add_candidates(source.peers, false);
+        torrent.add_addresses(source.peers, false);
         if let Some(info) = source.info {
             torrent.set_info(info);
         }
@@ -338,13 +314,14 @@ impl Torrent {
                 let _ = reply.send(Err(ReadError::Stopped));
             }
         }
-        self.announce_stopped();
+        let downloaded = self.downloaded;
+        let left = self.length().map_or(1 << 30, |length| length.saturating_sub(downloaded));
+        self.discovery.stop(discovery::Progress { uploaded: self.uploaded, downloaded, left });
         self.background.abort_all();
         self.peers.clear();
         self.shared.cache_used.fetch_sub(self.counted_ram, Ordering::Relaxed);
         self.counted_ram = 0;
-        self.shared.disk_used.fetch_sub(self.counted_disk, Ordering::Relaxed);
-        self.counted_disk = 0;
+        self.disk.account(0);
         if std::mem::take(&mut self.counted_active) {
             self.shared.active.fetch_sub(1, Ordering::Relaxed);
         }
@@ -359,13 +336,7 @@ impl Torrent {
             self.shared.cache_used.fetch_sub(self.counted_ram - now, Ordering::Relaxed);
         }
         self.counted_ram = now;
-        let now = self.store.as_ref().map_or(0, Store::disk_bytes);
-        if now > self.counted_disk {
-            self.shared.disk_used.fetch_add(now - self.counted_disk, Ordering::Relaxed);
-        } else {
-            self.shared.disk_used.fetch_sub(self.counted_disk - now, Ordering::Relaxed);
-        }
-        self.counted_disk = now;
+        self.disk.account(self.store.as_ref().map_or(0, Store::disk_bytes));
         let active = !self.streams.is_empty() || self.edges.iter().any(|e| e.preload);
         if active != self.counted_active {
             self.counted_active = active;
@@ -398,21 +369,17 @@ impl Torrent {
                     if info.private {
                         self.go_private();
                     }
-                    self.metadata = Default::default();
+                    self.metadata.reset();
                     self.set_info(info);
                 }
             }
             Command::AddPeers(peers) => {
-                self.add_candidates(peers, false);
+                self.add_addresses(peers, false);
                 self.connect_more();
             }
             Command::AddTrackers(trackers) => {
-                for t in trackers {
-                    if !self.trackers.contains(&t) && self.trackers.len() < crate::metainfo::MAX_TRACKERS {
-                        self.spawn_announcer(t.clone(), false);
-                        self.trackers.push(t);
-                    }
-                }
+                let length = self.length();
+                self.discovery.add(trackers, length);
             }
             Command::Incoming { addr, link } => self.on_incoming(addr, *link),
             Command::Stats(reply) => {
@@ -432,7 +399,7 @@ impl Torrent {
             Internal::DiskLoaded { piece, data } => self.on_disk_loaded(piece, data),
             Internal::DiskScanned(pieces) => self.on_disk_scanned(pieces),
             Internal::Peers { peers, open } => {
-                self.add_candidates(peers, open);
+                self.add_addresses(peers, open);
                 self.connect_more();
             }
         }
@@ -487,8 +454,8 @@ impl Torrent {
             uploaded: self.uploaded,
             download_speed: self.down.value,
             upload_speed: self.up.value,
-            peers_known: self.candidates.len(),
-            peers_pending: self.candidates.values().filter(|c| c.peer.is_none()).count(),
+            peers_known: self.addresses.known(),
+            peers_pending: self.addresses.not_connected(),
             peers_active: self.peers.values().filter(|p| p.connected()).count(),
             half_open: self.peers.values().filter(|p| !p.connected()).count(),
             seeders: self.peers.values().filter(|p| p.has.complete()).count(),

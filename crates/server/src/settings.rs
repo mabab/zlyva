@@ -11,7 +11,7 @@ use zlyva_engine::session::{Config, Encryption, DEFAULT_TRACKERS};
 pub const MAX_PRELOAD: u64 = 64 << 20;
 /// Memory used in front of a disk cache: what is being downloaded, played and just watched. The
 /// read-ahead itself lies on disk.
-const MEMORY_WITH_DISK: u64 = 96 << 20;
+const MEMORY_WITH_DISK: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(s.preload_bytes(), MAX_PRELOAD);
         let mut config = Config::default();
         s.apply(&mut config, std::path::Path::new("/data"), None);
-        assert_eq!((config.cache_size, config.disk_cache_size), (96 << 20, 8 << 30));
+        assert_eq!((config.cache_size, config.disk_cache_size), (64 << 20, 8 << 30));
         assert!(Settings::default().merged(&json!({"CacheSize": "big"})).is_none());
     }
 

@@ -1,17 +1,17 @@
-//! Peers: finding them, connecting, their messages, metadata and peer exchange.
+//! Peers: connecting, their messages, metadata and peer exchange.
 
-use super::{pieces::sha1_of as sha1, Internal, Rate, Torrent, MAX_CANDIDATES};
+use super::addresses::Ended;
+use super::senders::Damage;
+use super::{metadata, Rate, Torrent};
 use crate::bencode::{self, Value};
-use crate::metainfo::{Info, MAX_METADATA};
 use crate::net::Ways;
 use crate::peer::{self, Channels, Event, Link};
 use crate::picker::{Bitfield, PeerKey};
-use crate::tracker::{self, Announce};
-use crate::wire::{BlockRequest, ExtHandshake, Handshake, Message, MetadataMessage, BLOCK, EXT_METADATA, EXT_PEX, METADATA_CHUNK};
+use crate::tracker;
+use crate::wire::{BlockRequest, ExtHandshake, Handshake, Message, MetadataMessage, BLOCK, EXT_METADATA, EXT_PEX};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -66,8 +66,6 @@ pub(super) struct Peer {
     told_have: Bitfield,
     since: Instant,
     ext: ExtHandshake,
-    metadata_request: Option<(usize, Instant)>,
-    no_metadata: bool,
     told: HashSet<SocketAddr>,
     cancelled: VecDeque<(u32, u32)>,
     refused: Vec<(u32, Instant)>,
@@ -189,99 +187,28 @@ impl Peer {
     }
 }
 
-/// An address we know of.
-pub(super) struct Candidate {
-    pub peer: Option<PeerKey>,
-    /// Known only from the DHT, peer exchange or a tracker we added ourselves.
-    open: bool,
-    failures: u8,
-    not_before: Instant,
-}
-
-#[derive(Default)]
-pub(super) struct Metadata {
-    size: usize,
-    chunks: Vec<Option<Bytes>>,
-    contributors: HashSet<PeerKey>,
-    progressed: Option<Instant>,
-    started: Option<Instant>,
-}
-
-/// Longer than any real metadata takes; a peer can keep the 20 s rule happy for hours.
-const METADATA_DEADLINE: Duration = Duration::from_secs(120);
-
-impl Metadata {
-    fn overdue(&self) -> bool {
-        self.started.is_some_and(|at| at.elapsed() > METADATA_DEADLINE)
-    }
-}
-
-/// The size whose attempt was last dropped gives any other one a turn.
-fn worth_collecting(size: usize, slow: Option<usize>, mut offered: impl Iterator<Item = usize>) -> bool {
-    slow != Some(size) || !offered.any(|other| other != size)
-}
-
-/// Whether there is something to try in place of what is being collected: another size, or
-/// another peer than `sole`, the only one being asked. Without that, slow is better than
-/// starting over.
-fn better_offered(size: usize, sole: Option<PeerKey>, mut offers: impl Iterator<Item = (PeerKey, usize)>) -> bool {
-    offers.any(|(key, other)| other != size || sole.is_some_and(|sole| sole != key))
-}
-
-/// Applies a later handshake of the same peer, which only says what changed. A peer gets one
-/// claim about the metadata size: with a new one each time it could hold the attempt for good.
-/// False if it claims another.
-fn keeps_its_word(before: &ExtHandshake, now: &mut ExtHandshake) -> bool {
+/// Fills in what a later handshake of the same peer leaves out: it only says what changed.
+fn keep(before: &ExtHandshake, now: &mut ExtHandshake) {
     now.ut_metadata = now.ut_metadata.or(before.ut_metadata);
     now.ut_pex = now.ut_pex.or(before.ut_pex);
     now.reqq = now.reqq.or(before.reqq);
-    let same = !matches!((before.metadata_size, now.metadata_size), (Some(a), Some(b)) if a != b);
-    now.metadata_size = before.metadata_size.or(now.metadata_size);
-    same
-}
-
-fn routable(addr: &SocketAddr) -> bool {
-    let ip = addr.ip();
-    addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !crate::guard::off_limits(ip)
 }
 
 impl Torrent {
-    /// `open` marks addresses that do not come from the torrent's own trackers or its link.
-    pub(super) fn add_candidates(&mut self, peers: Vec<SocketAddr>, open: bool) {
-        // Answers from an open source can still be on their way when the torrent turns out private.
-        if open && self.private() {
-            return;
-        }
-        let now = Instant::now();
-        for addr in peers {
-            // Nothing that strangers name may lead us to a system service.
-            if !routable(&addr) || (open && addr.port() < 1024) || self.banned.contains(&addr.ip()) {
-                continue;
-            }
-            if self.candidates.len() >= MAX_CANDIDATES {
-                self.candidates.retain(|_, c| c.peer.is_some() || c.failures == 0);
-                if self.candidates.len() >= MAX_CANDIDATES {
-                    break;
-                }
-            }
-            let candidate = self
-                .candidates
-                .entry(addr)
-                .or_insert(Candidate { peer: None, failures: 0, not_before: now, open });
-            candidate.open &= open;
-        }
+    /// See `Addresses::add`.
+    pub(super) fn add_addresses(&mut self, addrs: Vec<SocketAddr>, open: bool) {
+        let private = self.private();
+        self.addresses.add(addrs, open, private, Instant::now());
     }
 
     /// Someone started playing: whoever hung up while there was nothing to fetch is dialled
     /// again at once instead of after the pause between attempts.
-    pub(super) fn wake_candidates(&mut self) {
-        let now = Instant::now();
-        let waiting = self.candidates.values_mut().filter(|c| c.peer.is_none() && c.failures == 0);
-        waiting.for_each(|c| c.not_before = c.not_before.min(now));
+    pub(super) fn wake_addresses(&mut self) {
+        self.addresses.wake(Instant::now());
         self.connect_more();
     }
 
-    fn private(&self) -> bool {
+    pub(super) fn private(&self) -> bool {
         self.store.as_ref().is_some_and(|s| s.info().private)
     }
 
@@ -319,11 +246,7 @@ impl Torrent {
         self.next_peer += 1;
         let now = Instant::now();
         let pieces = self.store.as_ref().map_or(0, |s| s.info().piece_count());
-        let ip = addr.ip();
-        let source = self.senders.iter().position(|&s| s == ip).unwrap_or_else(|| {
-            self.senders.push(ip);
-            self.senders.len() - 1
-        }) as u32;
+        let source = self.senders.number(addr.ip());
         self.peers.insert(
             key,
             Peer {
@@ -354,8 +277,6 @@ impl Torrent {
                 told_have: Bitfield::new(pieces),
                 since: now,
                 ext: ExtHandshake::default(),
-                metadata_request: None,
-                no_metadata: false,
                 told: HashSet::new(),
                 cancelled: VecDeque::new(),
                 refused: Vec::new(),
@@ -385,10 +306,7 @@ impl Torrent {
             .collect();
         for (key, addr) in gone {
             self.remove_peer(key, false);
-            if let Some(c) = self.candidates.get_mut(&addr) {
-                c.not_before = Instant::now();
-                c.failures = 0;
-            }
+            self.addresses.retry_now(addr, Instant::now());
         }
     }
 
@@ -402,17 +320,10 @@ impl Torrent {
         if outgoing >= limit || half_open >= MAX_HALF_OPEN || !self.hungry() {
             return;
         }
-        let now = Instant::now();
-        let mut eligible: Vec<(u8, SocketAddr)> = self
-            .candidates
-            .iter()
-            .filter(|(_, c)| c.peer.is_none() && c.not_before <= now)
-            .map(|(&a, c)| (c.failures, a))
-            .collect();
-        eligible.sort_by_key(|(failures, _)| *failures);
+        let due = self.addresses.due(Instant::now());
         let config = self.shared.config();
         let (encryption, ways) = (config.encryption, Ways { tcp: config.tcp, utp: config.utp });
-        for (_, addr) in eligible {
+        for addr in due {
             if outgoing >= limit || half_open >= MAX_HALF_OPEN {
                 break;
             }
@@ -423,9 +334,7 @@ impl Torrent {
             let net = self.shared.net.clone();
             let task = self.background.spawn(peer::outgoing(key, net, addr, hello, encryption, ways, channels));
             self.insert_peer(addr, control, uploads, task, false);
-            if let Some(c) = self.candidates.get_mut(&addr) {
-                c.peer = Some(key);
-            }
+            self.addresses.dialled(addr, key);
             half_open += 1;
         }
         // Finished connection tasks leave entries behind until collected.
@@ -436,7 +345,7 @@ impl Torrent {
         let limit = self.shared.config().max_connections;
         let incoming = self.peers.values().filter(|p| p.incoming);
         let same = incoming.clone().filter(|p| p.addr.ip() == addr.ip()).count();
-        if self.banned.contains(&addr.ip()) || incoming.count() >= (limit / 2).max(1) || same >= PER_ADDRESS {
+        if self.addresses.is_banned(addr.ip()) || incoming.count() >= (limit / 2).max(1) || same >= PER_ADDRESS {
             return;
         }
         let (control, uploads, channels) = self.channels();
@@ -447,26 +356,14 @@ impl Torrent {
 
     fn remove_peer(&mut self, key: PeerKey, penalise: bool) {
         let Some(peer) = self.peers.remove(&key) else { return };
+        self.metadata.gone(key);
         for (r, _) in &peer.inflight {
             self.requests.remove(key, r.index, r.begin / BLOCK);
         }
         self.requests.peer_gone(key);
-        if let Some(c) = self.candidates.get_mut(&peer.addr) {
-            if c.peer == Some(key) {
-                c.peer = None;
-                let useful = peer.down.value > 0.0 || peer.up.value > 0.0;
-                if !peer.connected() || penalise {
-                    c.failures = c.failures.saturating_add(1);
-                } else if useful {
-                    c.failures = 0;
-                }
-                let wait = if peer.connected() && useful { 5 } else { 20 * (c.failures as u64 + 1).pow(2) };
-                c.not_before = Instant::now() + Duration::from_secs(wait);
-                if c.failures >= 5 {
-                    self.candidates.remove(&peer.addr);
-                }
-            }
-        }
+        let useful = peer.down.value > 0.0 || peer.up.value > 0.0;
+        let ended = Ended { connected: peer.connected(), useful, penalise };
+        self.addresses.released(peer.addr, key, ended, Instant::now());
         self.needs_schedule = true;
     }
 
@@ -476,12 +373,11 @@ impl Torrent {
     }
 
     fn ban(&mut self, ip: IpAddr) {
-        self.banned.insert(ip);
+        self.addresses.ban(ip);
         let keys: Vec<PeerKey> = self.peers.iter().filter(|(_, p)| p.addr.ip() == ip).map(|(&k, _)| k).collect();
         for key in keys {
             self.remove_peer(key, true);
         }
-        self.candidates.retain(|a, _| a.ip() != ip);
     }
 
     /// Tells peers about a new piece. Pieces leave a cache that is smaller than the torrent,
@@ -505,31 +401,20 @@ impl Torrent {
     /// they cannot be told apart yet: their blocks are remembered, to be compared once the
     /// piece arrives intact, and it is fetched again from one peer alone.
     pub(super) fn blame(&mut self, piece: u32, senders: &[u32], data: &[u8]) {
-        let Some(&first) = senders.first() else { return };
-        if senders.iter().all(|&s| self.senders[s as usize] == self.senders[first as usize]) {
-            self.suspects.remove(&piece);
-            self.requests.release(piece);
-            return self.convict(self.senders[first as usize]);
+        match self.senders.failed(piece, senders, data) {
+            Damage::Nothing => {}
+            Damage::Guilty(ip) => {
+                self.requests.release(piece);
+                self.convict(ip);
+            }
+            Damage::Unclear => self.requests.make_exclusive(piece),
         }
-        self.requests.make_exclusive(piece);
-        let blocks = data.chunks(BLOCK as usize).zip(senders);
-        self.suspects
-            .insert(piece, blocks.map(|(block, &s)| (self.senders[s as usize], sha1(block))).collect());
     }
 
     /// The piece arrived intact: whoever had sent something else for one of its blocks lied.
     pub(super) fn settle_suspects(&mut self, piece: u32, data: &[u8]) {
         self.requests.release(piece);
-        let Some(records) = self.suspects.remove(&piece) else { return };
-        let mut guilty: Vec<IpAddr> = records
-            .iter()
-            .zip(data.chunks(BLOCK as usize))
-            .filter(|((_, sent), good)| *sent != sha1(good))
-            .map(|((ip, _), _)| *ip)
-            .collect();
-        guilty.sort_unstable();
-        guilty.dedup();
-        for ip in guilty {
+        for ip in self.senders.passed(piece, data) {
             self.convict(ip);
         }
     }
@@ -564,7 +449,7 @@ impl Torrent {
             let addr = self.peers[&key].addr;
             self.remove_peer(key, true);
             if myself {
-                self.candidates.remove(&addr);
+                self.addresses.forget(addr);
             }
             return;
         }
@@ -763,9 +648,8 @@ impl Torrent {
             0 => {
                 let Some(mut ext) = ExtHandshake::parse(payload) else { return };
                 let Some(peer) = self.peers.get_mut(&key) else { return };
-                if !keeps_its_word(&peer.ext, &mut ext) {
-                    peer.no_metadata = true;
-                }
+                self.metadata.handshake(key, ext.ut_metadata.is_some(), ext.metadata_size);
+                keep(&peer.ext, &mut ext);
                 peer.ext = ext;
                 self.request_metadata(key);
             }
@@ -781,160 +665,54 @@ impl Torrent {
         if self.store.is_some() {
             return;
         }
-        // Start over when whoever set the size is gone or nothing has arrived for a while.
-        let wanted = self.metadata.size;
-        let served = self.peers.values().any(|p| !p.no_metadata && p.ext.ut_metadata.is_some() && p.ext.metadata_size == Some(wanted));
-        let stale = self.metadata.progressed.is_some_and(|at| at.elapsed() > Duration::from_secs(20));
-        let sole = self.metadata_source.filter(|_| self.metadata_doubted);
-        let overdue = self.metadata.overdue() && better_offered(wanted, sole, self.metadata_offers());
-        if wanted != 0 && (!served || stale || overdue) {
-            self.metadata_slow = Some(self.forget_metadata().size);
-            // Asked alone and still not done: someone else's turn.
-            if let Some(sole) = sole.filter(|_| overdue) {
-                self.remove_peer(sole, true);
-            }
+        let ask = self.metadata.ask(key, Instant::now());
+        if let Some(late) = ask.drop {
+            self.remove_peer(late, true);
         }
+        let Some(chunk) = ask.chunk else { return };
         let Some(peer) = self.peers.get(&key) else { return };
-        let (Some(_), Some(size)) = (peer.ext.ut_metadata, peer.ext.metadata_size) else {
-            return;
-        };
-        if peer.no_metadata || peer.metadata_request.is_some() || size == 0 || size > MAX_METADATA {
-            return;
-        }
-        if self.metadata.size == 0 {
-            if !worth_collecting(size, self.metadata_slow, self.metadata_offers().map(|(_, offered)| offered)) {
-                return;
-            }
-            self.metadata.started = Some(Instant::now());
-            self.metadata.size = size;
-            self.metadata.chunks = vec![None; size.div_ceil(METADATA_CHUNK)];
-            self.metadata.progressed = Some(Instant::now());
-        }
-        if size != self.metadata.size {
-            return;
-        }
-        // Several peers together gave a wrong result: take all of it from one, so a liar shows.
-        if self.metadata_doubted {
-            let busy = |source: PeerKey| self.peers.get(&source).is_some_and(|p| !p.no_metadata);
-            if self.metadata_source.is_some_and(|source| source != key && busy(source)) {
-                return;
-            }
-            self.metadata_source = Some(key);
-        }
-        // Prefer a chunk nobody is fetching.
-        let busy: HashSet<usize> = self
-            .peers
-            .values()
-            .filter_map(|p| p.metadata_request.map(|(i, _)| i))
-            .collect();
-        let missing = |i: &usize| self.metadata.chunks[*i].is_none();
-        let chunk = (0..self.metadata.chunks.len())
-            .filter(missing)
-            .find(|i| !busy.contains(i))
-            .or_else(|| (0..self.metadata.chunks.len()).find(missing));
-        let Some(chunk) = chunk else { return };
-        let peer = self.peers.get_mut(&key).expect("present");
-        let id = peer.ext.ut_metadata.expect("checked above");
-        peer.metadata_request = Some((chunk, Instant::now()));
+        let Some(id) = peer.ext.ut_metadata else { return };
         let _ = peer.control.try_send(Message::Extended { id, payload: MetadataMessage::Request(chunk).encode() });
     }
 
-    /// The peers that can be asked for metadata, with the size each one claims.
-    fn metadata_offers(&self) -> impl Iterator<Item = (PeerKey, usize)> + '_ {
-        self.peers
-            .iter()
-            .filter(|(_, p)| !p.no_metadata && p.ext.ut_metadata.is_some())
-            .filter_map(|(&key, p)| Some((key, p.ext.metadata_size.filter(|&s| s > 0 && s <= MAX_METADATA)?)))
-    }
-
-    /// Drops what has been collected. Answers to questions already asked no longer apply.
-    fn forget_metadata(&mut self) -> Metadata {
-        for p in self.peers.values_mut() {
-            p.metadata_request = None;
+    fn request_metadata_from_all(&mut self) {
+        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
+        for key in keys {
+            self.request_metadata(key);
         }
-        self.metadata_source = None;
-        std::mem::take(&mut self.metadata)
     }
 
     fn on_metadata_message(&mut self, key: PeerKey, payload: Bytes) {
         let Some(message) = MetadataMessage::parse(payload) else { return };
         match message {
-            MetadataMessage::Request(piece) => {
+            MetadataMessage::Request(chunk) => {
                 let info = self.store.as_ref().map(|s| s.info().clone());
                 let Some(peer) = self.peers.get_mut(&key) else { return };
                 let Some(id) = peer.ext.ut_metadata else { return };
-                let reply = match info {
-                    Some(info) if piece < info.raw.len().div_ceil(METADATA_CHUNK) => {
-                        let from = piece * METADATA_CHUNK;
-                        let to = (from + METADATA_CHUNK).min(info.raw.len());
-                        MetadataMessage::Data { piece, total: info.raw.len(), data: info.raw.slice(from..to) }
-                    }
-                    _ => MetadataMessage::Reject(piece),
-                };
+                let reply = metadata::reply(info.as_deref(), chunk);
                 // Through the bounded queue: a flood of requests must not grow without limit.
                 let _ = peer.uploads.try_send(Message::Extended { id, payload: reply.encode() });
             }
-            MetadataMessage::Reject(_) => {
-                if let Some(peer) = self.peers.get_mut(&key) {
-                    peer.metadata_request = None;
-                    peer.no_metadata = true;
-                }
-            }
+            MetadataMessage::Reject(_) => self.metadata.rejected(key),
             MetadataMessage::Data { piece, total, data } => {
-                let Some(peer) = self.peers.get_mut(&key) else { return };
-                if peer.metadata_request.map(|(i, _)| i) != Some(piece) {
-                    return;
-                }
-                peer.metadata_request = None;
-                let expected = self
-                    .metadata
-                    .size
-                    .saturating_sub(piece * METADATA_CHUNK)
-                    .min(METADATA_CHUNK);
                 if self.store.is_some() {
                     return;
                 }
-                if total != self.metadata.size || data.len() != expected {
-                    peer.no_metadata = true;
-                    return;
-                }
-                let Some(slot) = self.metadata.chunks.get_mut(piece) else { return };
-                *slot = Some(Bytes::copy_from_slice(&data));
-                self.metadata.progressed = Some(Instant::now());
-                self.metadata.contributors.insert(key);
-                if self.metadata.chunks.iter().all(Option::is_some) {
-                    self.finish_metadata();
-                } else {
-                    self.request_metadata(key);
-                }
-            }
-        }
-    }
-
-    fn finish_metadata(&mut self) {
-        let metadata = self.forget_metadata();
-        let mut raw = BytesMut::with_capacity(metadata.size);
-        for chunk in metadata.chunks.iter().flatten() {
-            raw.extend_from_slice(chunk);
-        }
-        match Info::parse(raw.freeze(), Some(self.hash)) {
-            Ok(info) => {
-                if info.private {
-                    self.go_private();
-                }
-                self.set_info(info);
-            }
-            Err(e) => {
-                tracing::debug!(torrent = %self.hash, error = %e, "received metadata is wrong");
-                let contributors: Vec<PeerKey> = metadata.contributors.into_iter().collect();
-                if contributors.len() == 1 {
-                    self.remove_peer(contributors[0], true);
-                } else {
-                    self.metadata_doubted = true;
-                }
-                let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-                for key in keys {
-                    self.request_metadata(key);
+                match self.metadata.received(key, piece, total, &data, self.hash, Instant::now()) {
+                    metadata::Received::Ignored => {}
+                    metadata::Received::More => self.request_metadata(key),
+                    metadata::Received::Whole(info) => {
+                        if info.private {
+                            self.go_private();
+                        }
+                        self.set_info(info);
+                    }
+                    metadata::Received::Wrong { drop } => {
+                        if let Some(liar) = drop {
+                            self.remove_peer(liar, true);
+                        }
+                        self.request_metadata_from_all();
+                    }
                 }
             }
         }
@@ -955,7 +733,7 @@ impl Torrent {
             tracker::parse_compact6(added, &mut peers);
         }
         peers.truncate(100);
-        self.add_candidates(peers, true);
+        self.add_addresses(peers, true);
     }
 
     pub(super) fn exchange_peers(&mut self) {
@@ -999,7 +777,6 @@ impl Torrent {
     pub(super) fn expire_requests(&mut self) {
         let now = Instant::now();
         let mut dead = Vec::new();
-        let mut idle_metadata = Vec::new();
         for (&key, peer) in &mut self.peers {
             let has = &mut peer.has;
             peer.refused.retain(|&(piece, at)| {
@@ -1017,24 +794,13 @@ impl Torrent {
             if !peer.inflight.is_empty() && now.duration_since(peer.last_block) > Duration::from_secs(40) {
                 dead.push(key);
             }
-            if peer.metadata_request.is_some_and(|(_, at)| now.duration_since(at) > Duration::from_secs(10)) {
-                peer.metadata_request = None;
-                idle_metadata.push(key);
-            }
         }
         for key in dead {
             self.remove_peer(key, true);
         }
-        for key in idle_metadata {
-            if let Some(p) = self.peers.get_mut(&key) {
-                p.no_metadata = true;
-            }
-        }
+        self.metadata.expire(now);
         if self.store.is_none() && self.ticks % 8 == 0 {
-            let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-            for key in keys {
-                self.request_metadata(key);
-            }
+            self.request_metadata_from_all();
         }
     }
 
@@ -1060,7 +826,7 @@ impl Torrent {
         if self.peers.len() < limit / 2 {
             return;
         }
-        if !self.candidates.values().any(|c| c.peer.is_none() && c.failures == 0) {
+        if !self.addresses.any_fresh() {
             return;
         }
         let victim = self
@@ -1078,193 +844,21 @@ impl Torrent {
     // ---- discovery ----
 
     pub(super) fn start_discovery(&mut self) {
-        for t in self.trackers.clone() {
-            self.spawn_announcer(t, false);
-        }
-        if !self.private() {
-            for t in self.shared.config().default_trackers.clone() {
-                if !self.trackers.contains(&t) {
-                    let task = self.spawn_announcer(t.clone(), true);
-                    self.open_trackers.push((t.clone(), task));
-                    self.trackers.push(t);
-                }
-            }
-        }
-        self.start_dht();
+        let private = self.private();
+        let length = self.length();
+        self.discovery.start(private, length);
         self.connect_more();
     }
 
-    /// `open`: a tracker we added ourselves, which anybody may announce to.
-    pub(super) fn spawn_announcer(&mut self, url: String, open: bool) -> tokio::task::AbortHandle {
-        let shared = self.shared.clone();
-        let found = self.internal_tx.clone();
-        let announce = Announce {
-            info_hash: self.hash,
-            peer_id: shared.peer_id,
-            port: shared.listen_port,
-            uploaded: 0,
-            downloaded: 0,
-            // Unknown before the metadata; anything non-zero means "not a seeder".
-            left: self.store.as_ref().map_or(1 << 30, |s| s.info().total_length),
-            event: tracker::Event::Started,
-            numwant: 100,
-            key: shared.key,
-        };
-        self.announced = true;
-        self.background.spawn(async move {
-            let mut announce = announce;
-            let mut failures = 0u32;
-            loop {
-                let wait = match tracker::announce(&shared.client, &url, &announce).await {
-                    Ok(response) => {
-                        failures = 0;
-                        announce.event = tracker::Event::None;
-                        if found.send(Internal::Peers { peers: response.peers, open }).is_err() {
-                            return;
-                        }
-                        response.interval.clamp(Duration::from_secs(60), Duration::from_secs(1800))
-                    }
-                    Err(e) => {
-                        failures += 1;
-                        tracing::debug!(tracker = %crate::redact_url(&url), error = %e, "announce failed");
-                        Duration::from_secs((5u64 << failures.min(8)).min(900))
-                    }
-                };
-                tokio::time::sleep(wait).await;
-            }
-        })
-    }
-
-    pub(super) fn announce_stopped(&mut self) {
-        if !std::mem::take(&mut self.announced) {
-            return;
-        }
-        let announce = Announce {
-            info_hash: self.hash,
-            peer_id: self.shared.peer_id,
-            port: self.shared.listen_port,
-            uploaded: self.uploaded,
-            downloaded: self.downloaded,
-            left: self
-                .store
-                .as_ref()
-                .map_or(1 << 30, |s| s.info().total_length.saturating_sub(self.downloaded)),
-            event: tracker::Event::Stopped,
-            numwant: 0,
-            key: self.shared.key,
-        };
-        for url in self.trackers.clone() {
-            let client = self.shared.client.clone();
-            tokio::spawn(async move {
-                let _ = tracker::announce(&client, &url, &announce).await;
-            });
-        }
-    }
-
-    fn start_dht(&mut self) {
-        let Some(dht) = self.shared.dht.clone() else { return };
-        if self.private() {
-            return;
-        }
-        let found = self.internal_tx.clone();
-        let hash = self.hash;
-        let port = self.shared.listen_port;
-        let (peers_tx, mut peers_rx) = mpsc::unbounded_channel();
-        let forward = found.clone();
-        self.dht_tasks.push(self.background.spawn(async move {
-            while let Some(peers) = peers_rx.recv().await {
-                if forward.send(Internal::Peers { peers, open: true }).is_err() {
-                    return;
-                }
-            }
-        }));
-        let shared = self.shared.clone();
-        self.dht_tasks.push(self.background.spawn(async move {
-            let mut round = 0u32;
-            loop {
-                let answered = dht.get_peers(hash, port, peers_tx.clone()).await;
-                round += 1;
-                // Look again soon while the swarm is still being found.
-                let wait = if answered == 0 {
-                    15
-                } else if round < 3 || shared.active.load(Ordering::Relaxed) > 0 && round < 8 {
-                    45
-                } else {
-                    300
-                };
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-            }
-        }));
+    pub(super) fn length(&self) -> Option<u64> {
+        self.store.as_ref().map(|s| s.info().total_length)
     }
 
     /// The metadata says private: nothing that was found by asking the world may stay.
     pub(super) fn go_private(&mut self) {
-        self.stop_dht();
-        for (url, task) in std::mem::take(&mut self.open_trackers) {
-            task.abort();
-            self.trackers.retain(|t| *t != url);
+        self.discovery.go_private();
+        for key in self.addresses.forget_open() {
+            self.remove_peer(key, false);
         }
-        let open: Vec<(SocketAddr, Option<PeerKey>)> =
-            self.candidates.iter().filter(|(_, c)| c.open).map(|(&a, c)| (a, c.peer)).collect();
-        for (addr, peer) in open {
-            if let Some(key) = peer {
-                self.remove_peer(key, false);
-            }
-            self.candidates.remove(&addr);
-        }
-    }
-
-    pub(super) fn stop_dht(&mut self) {
-        for task in self.dht_tasks.drain(..) {
-            task.abort();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_size_that_ran_out_of_time_waits_for_one_other_try() {
-        assert!(worth_collecting(30_000, Some(16 << 20), [16 << 20, 30_000].into_iter()));
-        assert!(!worth_collecting(16 << 20, Some(16 << 20), [16 << 20, 30_000].into_iter()));
-        // Nothing else to try.
-        assert!(worth_collecting(16 << 20, Some(16 << 20), [16 << 20].into_iter()));
-        // Only the last one waits: invented sizes cannot shut the true one out for good.
-        assert!(worth_collecting(30_000, Some(40_000), [30_000, 40_000].into_iter()));
-    }
-
-    #[test]
-    fn a_peer_gets_one_claim_about_the_metadata() {
-        let claim = |ut_metadata, metadata_size| ExtHandshake { ut_metadata, metadata_size, ..ExtHandshake::default() };
-        let mut later = claim(None, None);
-        assert!(keeps_its_word(&claim(Some(3), Some(500)), &mut later));
-        assert_eq!((later.ut_metadata, later.metadata_size), (Some(3), Some(500)));
-        let mut other = claim(Some(3), Some(900));
-        assert!(!keeps_its_word(&claim(Some(3), Some(500)), &mut other));
-        assert_eq!(other.metadata_size, Some(500));
-        // One that had nothing to say yet may say it later.
-        let mut first = claim(Some(3), Some(500));
-        assert!(keeps_its_word(&claim(Some(3), None), &mut first));
-        assert_eq!(first.metadata_size, Some(500));
-    }
-
-    #[test]
-    fn slow_metadata_is_dropped_only_for_something_better() {
-        // A slow peer that is all there is gets to finish.
-        assert!(!better_offered(500, None, [(1, 500)].into_iter()));
-        // Peers with the same size are asked alongside: nothing is gained by starting over.
-        assert!(!better_offered(500, None, [(1, 500), (2, 500)].into_iter()));
-        // Unless only one is being asked, to tell who lies.
-        assert!(better_offered(500, Some(1), [(1, 500), (2, 500)].into_iter()));
-        assert!(!better_offered(500, Some(1), [(1, 500)].into_iter()));
-        // Another size altogether.
-        assert!(better_offered(500, None, [(1, 500), (3, 900)].into_iter()));
-
-        let long_ago = Instant::now().checked_sub(METADATA_DEADLINE * 2);
-        let fed_just_now = Metadata { started: long_ago, progressed: Some(Instant::now()), ..Metadata::default() };
-        assert!(long_ago.is_none() || fed_just_now.overdue());
-        assert!(!Metadata { started: Some(Instant::now()), ..Metadata::default() }.overdue());
     }
 }
