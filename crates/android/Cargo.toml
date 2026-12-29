@@ -11,4 +11,4 @@ crate-type = ["cdylib"]
 [dependencies]
 jni = "0.22.5"
 tokio = { version = "1.55.1", features = ["rt-multi-thread"] }
-zlyva-server = { version = "0.1.1", path = "../server" }
+zlyva-server = { version = "0.1.2", path = "../server" }

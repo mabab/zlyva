@@ -1,6 +1,6 @@
 //! Streams, the wanted list, the cache budget and what goes to disk and comes back.
 
-use super::{Edge, Internal, ReadError, Stream, Torrent};
+use super::{Edge, Internal, ReadError, Stream, Torrent, FRESH_AHEAD, GONE_AFTER};
 use crate::metainfo::Info;
 use crate::picker::{self, Class, Lane, PeerKey, PeerView, Want, TAIL_BYTES, URGENT_BYTES};
 use crate::store::{Disk, Store, Written};
@@ -66,11 +66,13 @@ impl Torrent {
     pub(super) fn open_stream(&mut self, file: usize, id: u64) -> Result<u64, ReadError> {
         let (from, to) = self.file_bounds(file).ok_or(ReadError::NoSuchFile)?;
         self.ghost = None;
+        self.left = None;
         self.streams.insert(
             id,
             Stream {
                 file,
                 position: from,
+                run_began: Instant::now(),
                 end: to,
                 last_read: Instant::now(),
                 waiting: None,
@@ -94,8 +96,12 @@ impl Torrent {
 
     pub(super) fn close_stream(&mut self, id: u64) {
         let Some(stream) = self.streams.remove(&id) else { return };
-        if self.streams.is_empty() && stream.position < stream.end {
-            self.ghost = Some((stream.position, stream.end));
+        self.stopped = Some((stream.position, stream.run_began));
+        if self.streams.is_empty() {
+            self.left = Some(Instant::now());
+            if stream.position < stream.end {
+                self.ghost = Some((stream.position, stream.end));
+            }
         }
         self.replan();
         self.last_active = Instant::now();
@@ -129,8 +135,12 @@ impl Torrent {
         let Some(info) = self.store.as_ref().map(|s| s.info().clone()) else {
             return;
         };
+        let since = self.run_of(absolute);
         let stream = self.streams.get_mut(&id).expect("checked above");
         let old = stream.position;
+        if absolute != old {
+            stream.run_began = since;
+        }
         stream.position = absolute;
         stream.last_read = Instant::now();
         stream.waiting = None;
@@ -156,6 +166,17 @@ impl Torrent {
                 self.preempt(info.piece_of(absolute));
             }
         }
+    }
+
+    /// When the run that a read at `absolute` continues began: that of a reader, open or just
+    /// closed, standing close to it, or now if there is none.
+    fn run_of(&self, absolute: u64) -> Instant {
+        let open = self.streams.values().map(|s| (s.position, s.run_began));
+        open.chain(self.stopped)
+            .filter(|&(at, _)| absolute.abs_diff(at) <= FRESH_AHEAD / 2)
+            .map(|(_, since)| since)
+            .min()
+            .unwrap_or_else(Instant::now)
     }
 
     /// Data at `absolute` if it is in memory, and whether it has been verified. Starts loading
@@ -269,6 +290,8 @@ impl Torrent {
         if bytes == 0 || to == from {
             return;
         }
+        // Somebody is about to play it: keep what it holds, as before anybody left.
+        self.left = None;
         self.edges.retain(|e| !e.preload);
         self.preload_moved = (0, Instant::now());
         self.edges.push(Edge { from, to: from.saturating_add(bytes).min(to), preload: true });
@@ -324,10 +347,13 @@ impl Torrent {
         let active = self.shared.active.load(Ordering::Relaxed) as u64;
         if self.streams.is_empty() && !self.edges.iter().any(|e| e.preload) {
             // Nobody reads this one: keep what it has only while others do not need the room.
-            if active == 0 {
-                limit
-            } else {
+            if active != 0 {
                 0
+            } else if self.left.is_some_and(|at| at.elapsed() > GONE_AFTER) {
+                // The player is gone: keep enough around where it stopped to come back to.
+                limit.min(self.fresh_ahead())
+            } else {
+                limit
             }
         } else {
             limit / active.max(1)
@@ -1183,6 +1209,99 @@ mod tests {
         session.remove(film.info_hash, true).await;
         assert!(mine.exists(), "removing the torrent removed it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    impl Bench {
+        /// A player takes these pieces one after another, each as it arrives.
+        fn watch(&mut self, id: u64, pieces: std::ops::Range<u64>) {
+            for piece in pieces {
+                self.arrive(piece as u32);
+                let (reply, _answer) = oneshot::channel();
+                self.torrent.read(id, piece * MB, MB as usize, reply);
+            }
+        }
+
+        fn jump(&mut self, id: u64, piece: u64) {
+            self.torrent.open_stream(0, id).unwrap();
+            let (reply, _answer) = oneshot::channel();
+            self.torrent.read(id, piece * MB, MB as usize, reply);
+        }
+
+        /// As if the reader had been at it for a minute.
+        fn stayed(&mut self, id: u64) {
+            self.torrent.streams.get_mut(&id).unwrap().run_began -= Duration::from_secs(60);
+        }
+
+        /// The last piece that would be fetched ahead of the readers.
+        fn furthest(&mut self) -> u64 {
+            self.torrent.wanted_stale = true;
+            self.torrent.rebuild_wanted();
+            let ahead = self.torrent.wanted.iter().filter(|w| w.class != Class::Edge);
+            ahead.map(|w| w.piece as u64).max().unwrap_or(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn read_ahead_is_short_until_a_player_stays_somewhere() {
+        let mut bench = bench("stays", 200, 1 << 20, 128 * MB, 0).await;
+        bench.jump(1, 50);
+        assert!(bench.furthest() < 70, "a fresh position fetches to piece {}", bench.furthest());
+        bench.stayed(1);
+        assert!(bench.furthest() > 100, "a paused player gets only to piece {}", bench.furthest());
+    }
+
+    #[tokio::test]
+    async fn a_player_asking_in_chunks_keeps_its_read_ahead() {
+        let mut bench = bench("chunks", 200, 1 << 20, 128 * MB, 0).await;
+        bench.jump(1, 50);
+        bench.watch(1, 50..62);
+        bench.stayed(1);
+        bench.torrent.close_stream(1);
+        bench.jump(2, 62);
+        assert!(bench.furthest() > 100, "the next chunk starts over: {}", bench.furthest());
+    }
+
+    #[tokio::test]
+    async fn only_a_little_is_fetched_after_the_player_leaves() {
+        let mut bench = bench("left", 200, 1 << 20, 128 * MB, 0).await;
+        bench.jump(1, 50);
+        bench.watch(1, 50..70);
+        bench.stayed(1);
+        bench.torrent.close_stream(1);
+        assert!(bench.furthest() < 90, "nobody watches, yet piece {} is wanted", bench.furthest());
+    }
+
+    #[tokio::test]
+    async fn a_preload_asked_for_after_the_player_left_is_not_thrown_away() {
+        let mut bench = bench("again", 200, 1 << 20, 128 * MB, 0).await;
+        bench.jump(1, 100);
+        bench.watch(1, 100..140);
+        bench.torrent.close_stream(1);
+        bench.torrent.left = Some(Instant::now() - Duration::from_secs(60));
+        bench.torrent.preload(0, 4 * MB);
+        for piece in [0, 1, 2, 3, 199] {
+            bench.arrive(piece);
+        }
+        bench.torrent.wanted_stale = true;
+        bench.torrent.trim();
+        let store = bench.torrent.store.as_ref().unwrap();
+        assert!((0..4).all(|p| store.get(p).is_some()), "the preload was dropped as soon as it was done");
+    }
+
+    #[tokio::test]
+    async fn memory_is_given_back_a_while_after_the_player_left() {
+        let mut bench = bench("back", 200, 1 << 20, 128 * MB, 0).await;
+        bench.jump(1, 0);
+        bench.watch(1, 0..60);
+        bench.torrent.close_stream(1);
+        let held = |b: &Bench| b.torrent.store.as_ref().unwrap().ram_bytes();
+        bench.torrent.trim();
+        assert!(held(&bench) >= 60 * MB, "a player that reconnects at once finds it all");
+        bench.torrent.left = Some(Instant::now() - Duration::from_secs(60));
+        bench.torrent.trim();
+        assert!(held(&bench) <= 16 * MB, "{} MB still held", held(&bench) / MB);
+        let store = bench.torrent.store.as_ref().unwrap();
+        assert!(store.get(59).is_some(), "where the player stopped is kept");
     }
 
     #[tokio::test]

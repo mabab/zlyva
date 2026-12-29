@@ -42,6 +42,8 @@ pub struct Cursor {
     pub end: u64,
     /// False once its stream has closed: it then only keeps read-ahead going.
     pub live: bool,
+    /// How many bytes past the position are worth fetching.
+    pub window: u64,
 }
 
 /// Read-ahead entries listed at once: enough to fill every queue, few enough to rebuild often.
@@ -75,7 +77,7 @@ pub fn wanted(
         let urgent_last = info
             .piece_of(urgent_end - 1)
             .max(info.piece_of((c.position + piece_len).min(c.end - 1)));
-        let ahead_end = c.position.saturating_add(share).min(c.end);
+        let ahead_end = c.position.saturating_add(share.min(c.window)).min(c.end);
         let ahead_last = info.piece_of(ahead_end.max(c.position + 1) - 1);
         if c.live {
             urgent.push((first..=urgent_last).collect());
@@ -496,11 +498,19 @@ mod tests {
     }
 
     fn cursor(position: u64, end: u64) -> Cursor {
-        Cursor { position, end, live: true }
+        Cursor { position, end, live: true, window: u64::MAX }
     }
 
     fn pieces(w: &[Want], class: Class) -> Vec<u32> {
         w.iter().filter(|w| w.class == class).map(|w| w.piece).collect()
+    }
+
+    #[test]
+    fn a_cursor_fetches_no_further_than_its_window() {
+        let info = info(100 << 20, 1 << 20);
+        let near = Cursor { window: 8 << 20, ..cursor(10 << 20, 100 << 20) };
+        let w = wanted(&info, &[near], &[], 64 << 20, |_| true);
+        assert_eq!(pieces(&w, Class::Ahead), (14..=17).collect::<Vec<_>>());
     }
 
     #[test]

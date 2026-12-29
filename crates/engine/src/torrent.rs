@@ -28,6 +28,13 @@ use tokio::time::Instant;
 const TICK: Duration = Duration::from_millis(250);
 /// A stream that has not read for this long, and is not waiting, is considered idle.
 const STREAM_IDLE: Duration = Duration::from_secs(3);
+/// Fetched ahead of a position nothing is known about yet, and of one nobody watches any more.
+const FRESH_AHEAD: u64 = 16 << 20;
+/// A player that has stayed this long without a jump is fetched ahead as far as the cache goes.
+/// Until then the next jump would most likely throw it away.
+const SETTLED_AFTER: Duration = Duration::from_secs(10);
+/// How long after the last reader left its memory is kept whole.
+const GONE_AFTER: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
@@ -145,6 +152,8 @@ struct Stream {
     file: usize,
     /// Absolute offset in the torrent of the next byte to serve.
     position: u64,
+    /// When the reading without a jump began.
+    run_began: Instant,
     end: u64,
     last_read: Instant,
     waiting: Option<(u64, usize, oneshot::Sender<Result<Bytes, ReadError>>)>,
@@ -188,6 +197,11 @@ pub(crate) struct Torrent {
     streams: BTreeMap<u64, Stream>,
     /// Where reading stopped when the last stream closed: keeps read-ahead going.
     ghost: Option<(u64, u64)>,
+    /// When the last reader closed; `None` while somebody reads and before anybody did.
+    left: Option<Instant>,
+    /// Where the reader closed last stopped, and when its run began: the next request of the
+    /// same player takes it from there.
+    stopped: Option<(u64, Instant)>,
     edges: Vec<Edge>,
     edge_files: HashSet<usize>,
     preload_waiting: Vec<(usize, u64)>,
@@ -249,6 +263,8 @@ impl Torrent {
             requests: Requests::default(),
             streams: BTreeMap::new(),
             ghost: None,
+            left: None,
+            stopped: None,
             edges: Vec::new(),
             edge_files: HashSet::new(),
             preload_waiting: Vec::new(),
@@ -518,9 +534,16 @@ impl Torrent {
         }
     }
 
+    /// [`FRESH_AHEAD`], or enough pieces to keep several in flight when they are large.
+    fn fresh_ahead(&self) -> u64 {
+        let piece = self.store.as_ref().map_or(0, |s| s.info().piece_length as u64);
+        FRESH_AHEAD.max(4 * piece)
+    }
+
     /// Cursors for the picker: streams that are waiting or reading first, newest first.
     fn cursors(&self) -> Vec<Cursor> {
         let now = Instant::now();
+        let fresh = self.fresh_ahead();
         let mut streams: Vec<(&u64, &Stream)> = self.streams.iter().collect();
         streams.sort_by_key(|(id, s)| (s.waiting.is_none(), u64::MAX - **id));
         let mut out: Vec<Cursor> = streams
@@ -529,11 +552,12 @@ impl Torrent {
                 position: s.position,
                 end: s.end,
                 live: s.waiting.is_some() || now.duration_since(s.last_read) < STREAM_IDLE,
+                window: if now.duration_since(s.run_began) < SETTLED_AFTER { fresh } else { u64::MAX },
             })
             .collect();
         if out.is_empty() {
             if let Some((position, end)) = self.ghost {
-                out.push(Cursor { position, end, live: false });
+                out.push(Cursor { position, end, live: false, window: fresh });
             }
         }
         out

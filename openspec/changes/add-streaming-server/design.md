@@ -58,6 +58,12 @@ behind a peer that turns out slow. A block is also asked from a second peer when
 late. A jump to a new position cancels outstanding requests that are no longer urgent. Only one `Have` set per peer
 is announced short of "everything": a cache smaller than the torrent must not make seeders take us for a seeder.
 
+Read-ahead reaches the whole cache only once a reader has stayed ten seconds without a jump, paused or playing; before
+that, and after the last reader has closed, it is 16 MB (more for large pieces), so that scrubbing and leaving do not
+fetch what nobody will watch. A request that goes on where an earlier one stood keeps its ten seconds. Fifteen seconds
+after the last reader left, memory is cut to those 16 MB around the place it stopped; a disk cache keeps everything.
+Within the first ten seconds after a jump, a network that drops leaves only those 16 MB to play from.
+
 ### uTP beside TCP
 Some peers can be reached only over uTP (BEP 29), mostly those behind routers that drop incoming TCP. One UDP socket
 on the peer port carries uTP and the DHT: a bencoded message starts with `d`, which no uTP header can. TCP is tried
@@ -95,16 +101,16 @@ One 700 MB film, 12 random seeks and ten seconds of playback, in a Linux contain
 
 | Swarm | Cache | Server | Start | Seek | 2 MB after seek | Memory, after / peak | CPU | Downloaded |
 |---|---|---|---|---|---|---|---|---|
-| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | Zlyva | 0.57 s | 0.05 s | 0.31 s | 103 / 104 MB | 3.0 s | 188 MB |
-| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | TorrServer | 0.58 s | 0.46 s | 0.79 s | 51 / 149 MB | 2.2 s | 161 MB |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | Zlyva | 1.05 s | 0.13 s | 0.74 s | 104 / 104 MB | 4.4 s | 178 MB |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | TorrServer | 1.82 s | 0.69 s | 1.67 s | 45 / 141 MB | 2.4 s | 101 MB |
-| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | Zlyva | 0.57 s | 0.05 s | 0.32 s | 71 / 72 MB | 3.1 s | 157 MB |
-| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | TorrServer | 0.60 s | 0.39 s | 0.76 s | 40 / 67 MB | 2.5 s | 161 MB |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | Zlyva | 1.11 s | 0.14 s | 0.72 s | 71 / 72 MB | 4.8 s | 153 MB |
-| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | TorrServer | 2.90 s | 1.63 s | 4.05 s | 27 / 66 MB | 2.9 s | 97 MB |
+| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | Zlyva | 0.58 s | 0.05 s | 0.31 s | 24 / 101 MB | 2.3 s | 127 MB |
+| 4 peers, 4 to 1 MB/s, 40 ms | 96 MB in memory | TorrServer | 0.56 s | 0.47 s | 0.81 s | 52 / 143 MB | 2.2 s | 160 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | Zlyva | 1.08 s | 0.13 s | 0.74 s | 24 / 96 MB | 4.4 s | 123 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 96 MB in memory | TorrServer | 2.41 s | 1.25 s | 3.13 s | 46 / 141 MB | 2.7 s | 97 MB |
+| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | Zlyva | 0.60 s | 0.05 s | 0.29 s | 24 / 73 MB | 2.7 s | 123 MB |
+| 4 peers, 4 to 1 MB/s, 40 ms | 384 MB on disk | TorrServer | 0.63 s | 0.44 s | 0.78 s | 39 / 66 MB | 2.3 s | 161 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | Zlyva | 1.16 s | 0.14 s | 0.72 s | 23 / 72 MB | 4.4 s | 121 MB |
+| 12 peers, 1.5 to 0.1 MB/s, 120 ms | 384 MB on disk | TorrServer | 2.14 s | 1.01 s | 2.49 s | 27 / 67 MB | 3.2 s | 99 MB |
 
-Seeking is where the difference is. TorrServer's numbers on the slow swarm also vary between runs (seek 0.7 to 1.7 s), while Zlyva's stay within a few percent. Memory is not all on Zlyva's side: it holds the budget it was given, 104 MB in memory mode and about 70 MB with a disk cache, while TorrServer drops what it no longer reads and sits lower between bursts, with a higher peak in memory mode. Zlyva also spends more CPU time because it downloads more in the same test; per megabyte downloaded the two are close on the slow swarm, and on the fast one TorrServer needs up to about a fifth less.
+Seeking is where the difference is. TorrServer's numbers on the slow swarm also vary a lot between runs (seek 0.5 to 1.6 s), while Zlyva's stay within a few percent. After playback Zlyva gives memory back and holds about 24 MB against 27 to 52 MB; its peak is lower with the cache in memory and a little higher with it on disk. It downloads less than TorrServer on the fast swarm and more on the slow one. CPU is not on Zlyva's side: it spends about 15 to 55 % more per downloaded megabyte, up to two seconds over the whole test. The test is mostly seeking, with ten seconds of playback; through a long watch Zlyva fetches as far ahead as its cache allows.
 
 These are synthetic swarms: peers never choke or leave, and the figures say nothing about a particular public
 torrent.

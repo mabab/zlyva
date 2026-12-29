@@ -91,6 +91,14 @@ On the local test swarms of `harness/` the first byte after a seek into uncached
 - **WHEN** the player asks for a position far away
 - **THEN** outstanding requests for the old position are cancelled and the new position is fetched first
 
+#### Scenario: A player that pauses
+- **WHEN** a player stays ten seconds at a place without a jump, reading or not
+- **THEN** the download goes on ahead of it until the cache is full
+
+#### Scenario: A player that has just jumped, or has left
+- **WHEN** a player has been at a place for under ten seconds, or has closed its last request
+- **THEN** no more than 16 MB, or four pieces if larger, is fetched ahead of where it is
+
 #### Scenario: Playback starts on a torrent whose peers hung up while it was idle
 - **WHEN** a stream opens and no peer is connected any more
 - **THEN** the known peers are dialled again at once
