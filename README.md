@@ -2,8 +2,10 @@
 
 [Українською](README.uk.md)
 
-A streaming server that plays a film from a torrent while it is still downloading. It speaks the
-TorrServer MatriX HTTP API, so TV apps, Lampa and other TorrServer clients work with it unchanged.
+A self-hosted torrent streaming server and a TorrServer alternative: it plays a film from a torrent
+while it is still downloading. It speaks the TorrServer MatriX HTTP API, so TV apps, Lampa and other
+TorrServer clients work with it unchanged. [Website](https://mabab.github.io/zlyva/).
+
 One static binary of 5 to 6 MB, written in Rust with its own BitTorrent engine.
 
 *Zlyva* (Злива) is Ukrainian for a downpour: a film gathers from many drops, pours where you are

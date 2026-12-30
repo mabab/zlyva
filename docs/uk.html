@@ -3,22 +3,38 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Злива: дивитися торент, поки він завантажується</title>
-<meta name="description" content="Сервер потокового перегляду з API TorrServer: один статичний бінарник із власним BitTorrent-рушієм на Rust.">
+<title>Злива: сервер для перегляду торентів, альтернатива TorrServer</title>
+<meta name="description" content="Домашній сервер для перегляду торентів без повного завантаження, з API TorrServer. Працює з Lampa й застосунками для телевізора, швидко перемотує. Один файл для Linux.">
+<link rel="canonical" href="https://mabab.github.io/zlyva/uk.html">
+<link rel="alternate" hreflang="en" href="https://mabab.github.io/zlyva/">
+<link rel="alternate" hreflang="uk" href="https://mabab.github.io/zlyva/uk.html">
+<link rel="alternate" hreflang="x-default" href="https://mabab.github.io/zlyva/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Zlyva">
+<meta property="og:title" content="Злива: сервер для перегляду торентів, альтернатива TorrServer">
+<meta property="og:description" content="Домашній сервер для перегляду торентів без повного завантаження, з API TorrServer. Працює з Lampa й застосунками для телевізора, швидко перемотує. Один файл для Linux.">
+<meta property="og:url" content="https://mabab.github.io/zlyva/uk.html">
+<meta property="og:locale" content="uk_UA">
+<meta property="og:locale:alternate" content="en_US">
+<meta property="og:image" content="https://mabab.github.io/zlyva/img/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Злива: плеєр у браузері із субтитрами">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="page.css">
 </head>
 <body>
 <header class="top">
   <a class="brand" href="uk.html"><img src="favicon.svg" alt="" width="30" height="30">Злива</a>
-  <nav><a href="index.html" lang="en" hreflang="en">In English</a><a href="https://github.com/mabab/zlyva">GitHub</a></nav>
+  <nav><a href="./" lang="en" hreflang="en">In English</a><a href="https://github.com/mabab/zlyva">GitHub</a></nav>
 </header>
 <main>
   <section class="hero">
     <h1>Дивіться, не чекаючи кінця завантаження</h1>
-    <p class="lead">Злива показує фільм із торента, поки той ще надходить. API таке саме, як у TorrServer, тож застосунок на телевізорі працює далі. Один статичний бінарник на 5–6 МБ, написаний на Rust.</p>
+    <p class="lead">Злива — домашній сервер для перегляду торентів: показує фільм, поки той ще надходить. API таке саме, як у TorrServer, тож застосунок на телевізорі працює далі. Один статичний бінарник на 5–6 МБ, написаний на Rust.</p>
     <p class="actions"><a class="button primary" href="https://github.com/mabab/zlyva/releases/latest">Завантажити</a><a class="button" href="https://github.com/mabab/zlyva">Код</a></p>
-    <img class="shot" src="img/player.png" alt="Плеєр із субтитрами" width="2560" height="1600">
+    <img class="shot" src="img/player.webp" alt="Плеєр із субтитрами" width="2560" height="1440">
   </section>
 
   <section class="demo">
@@ -33,12 +49,12 @@
     <h2>Плеєр у браузері</h2>
     <p>MKV перепаковується, а не перекодується, тож картинка оригінальна. Субтитри, звукові доріжки, наступна серія, продовження з місця зупинки.</p>
     <div class="shots">
-      <img class="shot" src="img/library.png" alt="Бібліотека доданих торентів" loading="lazy">
-      <img class="shot" src="img/film.png" alt="Сторінка фільму з файлом і звуковими доріжками" loading="lazy">
+      <img class="shot" src="img/library.webp" alt="Бібліотека доданих торентів" loading="lazy" width="2560" height="840">
+      <img class="shot" src="img/film.webp" alt="Сторінка фільму з файлом і звуковими доріжками" loading="lazy" width="2560" height="1440">
     </div>
     <div class="phones">
-      <img class="shot" src="img/phone-library.png" alt="Бібліотека на телефоні" loading="lazy">
-      <img class="shot" src="img/phone-series.png" alt="Серіал на телефоні" loading="lazy">
+      <img class="shot" src="img/phone-library.webp" alt="Бібліотека на телефоні" loading="lazy" width="780" height="1560">
+      <img class="shot" src="img/phone-series.webp" alt="Серіал на телефоні" loading="lazy" width="780" height="1560">
     </div>
   </section>
 

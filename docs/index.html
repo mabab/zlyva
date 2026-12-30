@@ -3,22 +3,38 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zlyva: watch a torrent while it downloads</title>
-<meta name="description" content="A streaming server with the TorrServer API: one static binary, its own BitTorrent engine in Rust.">
+<title>Zlyva: torrent streaming server, a TorrServer alternative</title>
+<meta name="description" content="Self-hosted torrent streaming server with the TorrServer API. Works with Lampa and TV apps, seeks fast, plays in the browser. One static Linux binary in Rust.">
+<link rel="canonical" href="https://mabab.github.io/zlyva/">
+<link rel="alternate" hreflang="en" href="https://mabab.github.io/zlyva/">
+<link rel="alternate" hreflang="uk" href="https://mabab.github.io/zlyva/uk.html">
+<link rel="alternate" hreflang="x-default" href="https://mabab.github.io/zlyva/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Zlyva">
+<meta property="og:title" content="Zlyva: torrent streaming server, a TorrServer alternative">
+<meta property="og:description" content="Self-hosted torrent streaming server with the TorrServer API. Works with Lampa and TV apps, seeks fast, plays in the browser. One static Linux binary in Rust.">
+<meta property="og:url" content="https://mabab.github.io/zlyva/">
+<meta property="og:locale" content="en_US">
+<meta property="og:locale:alternate" content="uk_UA">
+<meta property="og:image" content="https://mabab.github.io/zlyva/img/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Zlyva: the browser player with subtitles">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="page.css">
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="index.html"><img src="favicon.svg" alt="" width="30" height="30">Zlyva</a>
+  <a class="brand" href="./"><img src="favicon.svg" alt="" width="30" height="30">Zlyva</a>
   <nav><a href="uk.html" lang="uk" hreflang="uk">Українською</a><a href="https://github.com/mabab/zlyva">GitHub</a></nav>
 </header>
 <main>
   <section class="hero">
     <h1>Press play before the download is done</h1>
-    <p class="lead">Zlyva streams a film from a torrent while it is still arriving. It speaks the TorrServer API, so your TV app keeps working. One static binary of 5 to 6 MB, written in Rust.</p>
+    <p class="lead">Zlyva is a self-hosted torrent streaming server: it plays a film while it is still arriving. It speaks the TorrServer API, so your TV app keeps working. One static binary of 5 to 6 MB, written in Rust.</p>
     <p class="actions"><a class="button primary" href="https://github.com/mabab/zlyva/releases/latest">Download</a><a class="button" href="https://github.com/mabab/zlyva">Source code</a></p>
-    <img class="shot" src="img/player.png" alt="The player with subtitles" width="2560" height="1600">
+    <img class="shot" src="img/player.webp" alt="The player with subtitles" width="2560" height="1440">
   </section>
 
   <section class="demo">
@@ -33,12 +49,12 @@
     <h2>A player in the browser</h2>
     <p>MKV is repackaged, not transcoded, so the picture is the original one. Subtitles, audio tracks, next episode, resume where you left off. The interface is in Ukrainian.</p>
     <div class="shots">
-      <img class="shot" src="img/library.png" alt="Library of added torrents" loading="lazy">
-      <img class="shot" src="img/film.png" alt="Page of one film with its file and audio tracks" loading="lazy">
+      <img class="shot" src="img/library.webp" alt="Library of added torrents" loading="lazy" width="2560" height="840">
+      <img class="shot" src="img/film.webp" alt="Page of one film with its file and audio tracks" loading="lazy" width="2560" height="1440">
     </div>
     <div class="phones">
-      <img class="shot" src="img/phone-library.png" alt="The library on a phone" loading="lazy">
-      <img class="shot" src="img/phone-series.png" alt="A series on a phone" loading="lazy">
+      <img class="shot" src="img/phone-library.webp" alt="The library on a phone" loading="lazy" width="780" height="1560">
+      <img class="shot" src="img/phone-series.webp" alt="A series on a phone" loading="lazy" width="780" height="1560">
     </div>
   </section>
 
