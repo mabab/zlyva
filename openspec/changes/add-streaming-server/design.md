@@ -55,7 +55,11 @@ Every open range is a *cursor*. From the cursors the picker derives an ordered l
 budget). Urgent blocks go one by one to whichever peer will deliver them first, in the order the player needs them,
 and no peer is given more than about half a second of its own speed: more would strand data a player waits for
 behind a peer that turns out slow. A block is also asked from a second peer when the first would deliver it too
-late. A jump to a new position cancels outstanding requests that are no longer urgent. Only one `Have` set per peer
+late. When a player is
+stopped, the next 2 MB it needs go before any work further ahead: a block held by a peer that has slowed down is moved
+to a fast one, which drops what it has queued for later. A request unanswered for two seconds counts as stuck, since
+some peers silently skip one. Without this, a film of 16 MB pieces near the speed of the line kept stopping on a few
+missing blocks (`harness/heavy.py`). A jump to a new position cancels outstanding requests that are no longer urgent. Only one `Have` set per peer
 is announced short of "everything": a cache smaller than the torrent must not make seeders take us for a seeder.
 
 Read-ahead reaches the whole cache only once a reader has stayed ten seconds without a jump, paused or playing; before

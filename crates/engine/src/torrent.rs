@@ -131,6 +131,8 @@ pub(crate) enum Internal {
 struct Rate {
     window: u64,
     value: f64,
+    /// The last second alone.
+    last: f64,
 }
 
 impl Rate {
@@ -140,6 +142,7 @@ impl Rate {
 
     fn roll(&mut self, seconds: f64) {
         let now = self.window as f64 / seconds;
+        self.last = now;
         self.value = if now > self.value { (self.value + now) / 2.0 } else { self.value * 0.7 + now * 0.3 };
         if self.value < 1.0 {
             self.value = 0.0;
@@ -211,6 +214,8 @@ pub(crate) struct Torrent {
     urgent: HashSet<u32>,
     wanted_stale: bool,
     needs_schedule: bool,
+    /// When fast peers were last turned to what a player is stopped on.
+    rescued: Option<Instant>,
 
     disk: disk_tier::DiskTier,
 
@@ -273,6 +278,7 @@ impl Torrent {
             urgent: HashSet::new(),
             wanted_stale: true,
             needs_schedule: false,
+            rescued: None,
             disk,
             counted_ram: 0,
             counted_active: false,

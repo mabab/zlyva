@@ -85,13 +85,15 @@ async def accept_handshake(reader, writer, info_hash, rtt):
 
 
 class ShapedSeeder:
-    def __init__(self, torrent, path, rate, rtt, host="127.0.0.1", corrupt=False):
+    def __init__(self, torrent, path, rate, rtt, host="127.0.0.1", corrupt=False, forgets=0):
         info = lt.torrent_info(lt.bdecode(torrent))
         self.info_hash = info.info_hashes().v1.to_bytes()
         self.piece_length = info.piece_length()
         self.pieces = info.num_pieces()
         self.rate, self.rtt, self.host = rate, rtt, host
         self.corrupt = corrupt
+        self.forgets = forgets  # one request in so many is never answered, as some real peers do
+        self.asked = 0
         self.file = open(path, "rb")
         self.data = mmap.mmap(self.file.fileno(), 0, access=mmap.ACCESS_READ)
         self.sent = 0
@@ -157,6 +159,9 @@ class ShapedSeeder:
                 if message[0] in (6, 8):
                     request = struct.unpack(">III", message[1:13])
                     if message[0] == 6:
+                        self.asked += 1
+                        if self.forgets and self.asked % self.forgets == 0:
+                            continue
                         queue.append((self.loop.time() + self.rtt, request))
                         wake.set()
                     else:

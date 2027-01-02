@@ -107,6 +107,10 @@ On the local test swarms of `harness/` the first byte after a seek into uncached
 - **WHEN** the block at the playback position is queued at a slow peer and a faster peer has it
 - **THEN** the block is also asked from the faster peer
 
+#### Scenario: A peer never answers a request
+- **WHEN** a player is stopped on a block whose request has been unanswered for two seconds
+- **THEN** the block is asked from another peer that has it, before work further ahead
+
 #### Scenario: Only a slow peer has the needed piece
 - **WHEN** no faster peer has the piece a player is stopped in
 - **THEN** it is asked from the slow peer before anything further ahead

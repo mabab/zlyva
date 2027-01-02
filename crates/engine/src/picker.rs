@@ -16,7 +16,9 @@ pub const URGENT_BYTES: u64 = 4 << 20;
 /// Tail of a video file fetched early: players read the container index there first.
 pub const TAIL_BYTES: u64 = 1 << 20;
 /// Most peers one block is asked from.
-const MAX_DUPLICATES: usize = 3;
+pub const MAX_DUPLICATES: usize = 3;
+/// How much past the point where a player is stopped is raced before anything else is asked for.
+pub const RACE_BYTES: u64 = 2 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
@@ -223,6 +225,36 @@ pub struct Lane<'a> {
     pub rate: f64,
 }
 
+/// A peer that could step in for a late one; see [`rescue`].
+pub struct Rescuer {
+    pub key: PeerKey,
+    /// Seconds it needs for a block.
+    pub pace: f64,
+    /// Blocks it will send first whatever we do: on their way, or needed just as much.
+    pub ahead: usize,
+}
+
+/// Who should send the blocks a player is stopped on in place of holders that are late. `late` are
+/// the blocks in the order they are needed, each with the seconds until it is expected and those
+/// already asked for it. A block changes hands when that at least halves the wait.
+pub fn rescue(late: &[(u32, f64, Vec<PeerKey>)], rescuers: &mut [Rescuer]) -> Vec<(PeerKey, u32)> {
+    let mut out = Vec::new();
+    for (block, eta, holders) in late {
+        let arrival = |r: &Rescuer| (r.ahead + 1) as f64 * r.pace;
+        let best = rescuers
+            .iter_mut()
+            .filter(|r| !holders.contains(&r.key))
+            .min_by(|a, b| arrival(a).total_cmp(&arrival(b)));
+        if let Some(r) = best {
+            if arrival(r) < eta * 0.5 {
+                r.ahead += 1;
+                out.push((r.key, *block));
+            }
+        }
+    }
+    out
+}
+
 /// Blocks asked for and not yet received.
 #[derive(Default)]
 pub struct Requests {
@@ -250,7 +282,7 @@ impl Requests {
         self.exclusive.remove(&piece);
     }
 
-    fn may(&self, piece: u32, peer: PeerKey) -> bool {
+    pub fn may(&self, piece: u32, peer: PeerKey) -> bool {
         self.exclusive
             .get(&piece)
             .is_none_or(|owner| owner.is_none_or(|o| o == peer))
@@ -330,7 +362,7 @@ impl Requests {
         out
     }
 
-    fn add(&mut self, piece: u32, blocks: u32, block: u32, peer: PeerKey) {
+    pub fn add(&mut self, piece: u32, blocks: u32, block: u32, peer: PeerKey) {
         let entry = self
             .pieces
             .entry(piece)
@@ -377,6 +409,63 @@ impl Requests {
         self.unclaim(piece);
     }
 
+    /// Asks `peer` too for urgent blocks whose holder is slow. Where a player is stopped they are
+    /// raced in the order it needs them; elsewhere from the end of the piece, so that the holder
+    /// (who delivers from the start) and we meet in the middle. `stopped`: only the next
+    /// [`RACE_BYTES`] of the pieces a player is stopped in.
+    #[allow(clippy::too_many_arguments)]
+    fn race(
+        &mut self,
+        peer: &PeerView,
+        wanted: &[Want],
+        store: &Store,
+        slots: usize,
+        stopped: bool,
+        holder_eta: &impl Fn(PeerKey, BlockRequest) -> f64,
+        out: &mut Vec<BlockRequest>,
+    ) {
+        for want in wanted.iter().take_while(|w| w.class == Class::Urgent) {
+            let piece = want.piece;
+            let may_ask = peer.has.get(piece) && (!peer.choked || peer.allowed_fast.contains(&piece));
+            if !store.is_partial(piece) || !may_ask || !self.may(piece, peer.key) {
+                continue;
+            }
+            let blocks = store.blocks(piece);
+            let first = peer.blocking.get(&piece).map(|&f| f.min(blocks));
+            // While a player waits, a tenth of a second is worth a wasted block.
+            let patience = if first.is_some() { 0.08 } else { 0.4 };
+            let order: Box<dyn Iterator<Item = u32>> = match first {
+                Some(first) if stopped => Box::new(first..blocks.min(first + (RACE_BYTES / crate::wire::BLOCK as u64) as u32)),
+                None if stopped => continue,
+                Some(first) => Box::new((first..blocks).chain(0..first)),
+                None => Box::new((0..blocks).rev()),
+            };
+            for block in order {
+                let holders = self.holders(piece, block);
+                if store.block_received(piece, block)
+                    || holders.is_empty()
+                    || holders.len() >= MAX_DUPLICATES
+                    || holders.contains(&peer.key)
+                {
+                    continue;
+                }
+                let request = store.request(piece, block);
+                let best = holders
+                    .iter()
+                    .map(|&h| holder_eta(h, request))
+                    .fold(f64::INFINITY, f64::min);
+                // Worth it only when we are clearly faster and the wait is noticeable.
+                if best > patience && peer.eta < best * 0.6 {
+                    out.push(request);
+                    self.add(piece, blocks, block, peer.key);
+                    if out.len() == slots {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Picks up to `slots` blocks for `peer`. `reserve` makes room in the cache for a new
     /// piece (and opens it), or says there is none. `holder_eta` estimates when a current
     /// holder will deliver a block.
@@ -396,6 +485,13 @@ impl Requests {
             return out;
         }
         let may_ask = |piece: u32| peer.has.get(piece) && (!peer.choked || peer.allowed_fast.contains(&piece));
+
+        // 0. What a player is stopped on, if its holder is late. Work further ahead always fills the
+        // queue, so what comes after it would never be raced.
+        self.race(peer, wanted, store, slots, true, &holder_eta, &mut out);
+        if out.len() == slots {
+            return out;
+        }
 
         // 1. Blocks nobody has been asked for, in order of importance.
         for &want in wanted {
@@ -433,46 +529,8 @@ impl Requests {
             }
         }
 
-        // 2. Urgent blocks that are waiting behind a slow peer. Where a player is stopped they
-        // are raced in the order it needs them; elsewhere from the end of the piece, so that the
-        // holder (who delivers from the start) and we meet in the middle.
-        for want in wanted.iter().take_while(|w| w.class == Class::Urgent) {
-            let piece = want.piece;
-            if !store.is_partial(piece) || !may_ask(piece) || !self.may(piece, peer.key) {
-                continue;
-            }
-            let blocks = store.blocks(piece);
-            // While a player waits, a tenth of a second is worth a wasted block.
-            let first = peer.blocking.get(&piece).map(|&f| f.min(blocks));
-            let patience = if first.is_some() { 0.08 } else { 0.4 };
-            let order: Box<dyn Iterator<Item = u32>> = match first {
-                Some(first) => Box::new((first..blocks).chain(0..first)),
-                None => Box::new((0..blocks).rev()),
-            };
-            for block in order {
-                let holders = self.holders(piece, block);
-                if store.block_received(piece, block)
-                    || holders.is_empty()
-                    || holders.len() >= MAX_DUPLICATES
-                    || holders.contains(&peer.key)
-                {
-                    continue;
-                }
-                let request = store.request(piece, block);
-                let best = holders
-                    .iter()
-                    .map(|&h| holder_eta(h, request))
-                    .fold(f64::INFINITY, f64::min);
-                // Worth it only when we are clearly faster and the wait is noticeable.
-                if best > patience && peer.eta < best * 0.6 {
-                    out.push(request);
-                    self.add(piece, blocks, block, peer.key);
-                    if out.len() == slots {
-                        return out;
-                    }
-                }
-            }
-        }
+        // 2. Urgent blocks that are waiting behind a slow peer.
+        self.race(peer, wanted, store, slots, false, &holder_eta, &mut out);
         out
     }
 }
@@ -584,6 +642,37 @@ mod tests {
         let b = requests.assign(&view(2, &has, &none, 0.05), &want, &mut store, 10, false, reserve, |_, _| 5.0);
         assert_eq!(b, a.iter().rev().copied().collect::<Vec<_>>());
         assert_eq!(requests.received(2, 0, 0), [1]);
+    }
+
+    #[test]
+    fn late_blocks_go_to_whoever_delivers_them_soonest() {
+        let peer = |key, pace, ahead| Rescuer { key, pace, ahead };
+        let late = [(3, 1.0, vec![1]), (4, 1.1, vec![1]), (5, 1.2, vec![1, 2]), (6, 0.1, vec![1])];
+        let got = rescue(&late, &mut [peer(1, 0.001, 0), peer(2, 0.01, 2), peer(3, 0.02, 5)]);
+        // 2 is the quickest, except for the block it holds itself. Block 6 comes soon by itself.
+        assert_eq!(got, [(2, 3), (2, 4), (3, 5)]);
+    }
+
+    #[test]
+    fn what_a_player_is_stopped_on_is_raced_before_work_further_ahead() {
+        let info = info(8 << 20, 512 << 10);
+        let mut store = Store::new(info.clone());
+        let mut requests = Requests::default();
+        let (has, none) = (Bitfield::full(info.piece_count()), HashSet::new());
+        let want = [Want { piece: 0, class: Class::Urgent }, Want { piece: 1, class: Class::Ahead }];
+        let lane = |key| Lane { key, has: &has, choked: false, allowed_fast: &none, slow: false, queued: 0, depth: 64, rate: 1e5 };
+        requests.assign_urgent(&mut [lane(1)], &want, &HashMap::new(), &mut store, false, reserve);
+        // Piece 1 alone would fill these slots.
+        let at = HashMap::from([(0, 20)]);
+        let mut fast = view(2, &has, &none, 0.5);
+        let got = requests.assign(&fast, &want, &mut store, 4, false, reserve, |_, _| 5.0);
+        assert!(got.iter().all(|r| r.index == 1), "nobody is stopped: {got:?}");
+        fast.blocking = &at;
+        let got = requests.assign(&fast, &want, &mut store, 4, false, reserve, |_, _| 5.0);
+        assert_eq!(got.iter().map(|r| (r.index, r.begin / BLOCK)).collect::<Vec<_>>(), [(0, 20), (0, 21), (0, 22), (0, 23)]);
+        // A holder that is on time is left alone.
+        let got = requests.assign(&fast, &want, &mut store, 4, false, reserve, |_, _| 0.6);
+        assert!(got.iter().all(|r| r.index == 1), "{got:?}");
     }
 
     #[test]

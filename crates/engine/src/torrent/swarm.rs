@@ -19,6 +19,9 @@ use tokio::time::Instant;
 
 const MAX_HALF_OPEN: usize = 40;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+/// A queue holds about a second of work. A request out for longer than this was passed over or is
+/// stuck: it may never be answered, whatever else the peer sends.
+const OVERDUE: Duration = Duration::from_secs(2);
 /// Queued uploads per peer.
 const UPLOAD_QUEUE: usize = 64;
 /// Protocol messages waiting to be written to one peer. Ours stay far below this; only a peer
@@ -179,11 +182,21 @@ impl Peer {
             .iter()
             .position(|(r, _)| r == request)
             .unwrap_or(self.inflight.len());
+        if self.inflight.get(position).is_some_and(|(_, at)| at.elapsed() > OVERDUE) {
+            return f64::INFINITY;
+        }
         // A peer that has gone quiet cannot be trusted with an estimate from its past speed.
         if self.last_block.elapsed() > Duration::from_secs(3) {
             return f64::INFINITY;
         }
-        (position + 1) as f64 * BLOCK as f64 / self.speed().max(16.0 * 1024.0)
+        // A peer that has just slowed down still looks fast on average.
+        let speed = if self.down.value > 0.0 { self.down.value.min(self.down.last * 1.2) } else { self.speed() };
+        let pace = BLOCK as f64 / speed.max(16.0 * 1024.0);
+        // Its speed is measured over seconds. Silent for much longer than a block takes, it has
+        // slowed down since: expect the next one no sooner than it has already taken.
+        let silent = self.last_block.elapsed().as_secs_f64();
+        let pace = if silent > 4.0 * pace + 0.25 { silent } else { pace };
+        (position + 1) as f64 * pace
     }
 }
 

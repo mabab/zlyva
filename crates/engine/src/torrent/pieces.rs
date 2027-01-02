@@ -2,7 +2,7 @@
 
 use super::{Edge, Internal, ReadError, Stream, Torrent, FRESH_AHEAD, GONE_AFTER};
 use crate::metainfo::Info;
-use crate::picker::{self, Class, Lane, PeerKey, PeerView, Want, TAIL_BYTES, URGENT_BYTES};
+use crate::picker::{self, Class, Lane, PeerKey, PeerView, Rescuer, Want, MAX_DUPLICATES, RACE_BYTES, TAIL_BYTES, URGENT_BYTES};
 use crate::store::{Disk, Store, Written};
 use crate::wire::{BlockRequest, BLOCK};
 use bytes::Bytes;
@@ -23,6 +23,9 @@ const MAX_BACK: u64 = 64 << 20;
 const MAX_CHUNK: usize = 1 << 20;
 /// How far ahead of a player pieces are read back from disk.
 const PREFETCH: u64 = 8 << 20;
+/// How often fast peers may be turned to what a player is stopped on, and how late that must be.
+const RESCUE_EVERY: Duration = Duration::from_millis(250);
+const LATE: f64 = 0.3;
 /// A preload that gains nothing for this long is given up.
 const PRELOAD_PATIENCE: Duration = Duration::from_secs(120);
 
@@ -573,6 +576,74 @@ impl Torrent {
         }
     }
 
+    /// A player is stopped and the blocks it needs next sit with peers that have slowed down. A
+    /// piece of many megabytes is full of such holes, and a fast peer would get to them only after
+    /// the second of work it has queued: it drops that work and sends them first.
+    fn rescue(&mut self, blocking: &HashMap<u32, u32>) {
+        let now = Instant::now();
+        if blocking.is_empty() || self.rescued.is_some_and(|at| now.duration_since(at) < RESCUE_EVERY) {
+            return;
+        }
+        let Some(store) = &self.store else { return };
+        let best = self.peers.values().filter(|p| !p.choking_us).map(|p| p.speed()).fold(0.0, f64::max);
+        let mut orders: Vec<(PeerKey, u32, u32)> = Vec::new();
+        for (&piece, &first) in blocking.iter().filter(|(&p, _)| store.is_partial(p)) {
+            let window = first..store.blocks(piece).min(first + (RACE_BYTES / BLOCK as u64) as u32);
+            let late: Vec<(u32, f64, Vec<PeerKey>)> = window
+                .clone()
+                .filter(|&b| !store.block_received(piece, b))
+                .filter_map(|b| {
+                    let holders = self.requests.holders(piece, b);
+                    let request = store.request(piece, b);
+                    let eta = holders
+                        .iter()
+                        .map(|h| self.peers.get(h).map_or(f64::INFINITY, |p| p.eta_of(&request)))
+                        .fold(f64::INFINITY, f64::min);
+                    (!holders.is_empty() && holders.len() < MAX_DUPLICATES && eta > LATE).then(|| (b, eta, holders.to_vec()))
+                })
+                .collect();
+            if late.is_empty() {
+                continue;
+            }
+            let needed = |r: &BlockRequest| r.index == piece && window.contains(&(r.begin / BLOCK));
+            let mut rescuers: Vec<Rescuer> = self
+                .peers
+                .iter()
+                .filter(|(&k, p)| {
+                    p.connected() && p.has.get(piece) && !p.choking_us && p.speed() >= best / 4.0 && self.requests.may(piece, k)
+                })
+                .map(|(&key, p)| {
+                    let pace = BLOCK as f64 / p.speed().max(16.0 * 1024.0);
+                    let coming = (0.1 / pace) as usize;
+                    let ahead = p.inflight.iter().enumerate().filter(|(i, (r, _))| *i < coming || needed(r)).count();
+                    Rescuer { key, pace, ahead }
+                })
+                .collect();
+            let given = picker::rescue(&late, &mut rescuers);
+            let turned: HashSet<PeerKey> = given.iter().map(|g| g.0).collect();
+            for key in turned {
+                let peer = self.peers.get_mut(&key).expect("present");
+                let coming = (0.1 * peer.speed() / BLOCK as f64) as usize;
+                let (keep, dropped): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut peer.inflight).into_iter().enumerate().partition(|(i, (r, _))| *i < coming || needed(r));
+                peer.inflight = keep.into_iter().map(|(_, r)| r).collect();
+                for (_, (r, _)) in dropped {
+                    peer.cancel(r);
+                    self.requests.remove(key, r.index, r.begin / BLOCK);
+                }
+            }
+            orders.extend(given.into_iter().map(|(key, block)| (key, piece, block)));
+        }
+        if orders.is_empty() {
+            return;
+        }
+        self.rescued = Some(now);
+        for (key, piece, block) in orders {
+            self.requests.add(piece, store.blocks(piece), block, key);
+            self.peers.get_mut(&key).expect("present").send_request(store.request(piece, block), now);
+        }
+    }
+
     /// Hands out block requests to every peer with room in its queue.
     pub(super) fn schedule(&mut self) {
         if self.store.is_none() {
@@ -582,6 +653,18 @@ impl Torrent {
         if self.wanted.is_empty() {
             return;
         }
+        // Pieces a player is stopped in, with the first block it needs.
+        let blocking: HashMap<u32, u32> = {
+            let info = self.store.as_ref().expect("checked above").info();
+            let mut blocking = HashMap::new();
+            for (absolute, _, _) in self.streams.values().filter_map(|s| s.waiting.as_ref()) {
+                let block = ((absolute % info.piece_length as u64) / BLOCK as u64) as u32;
+                let first = blocking.entry(info.piece_of(*absolute)).or_insert(block);
+                *first = block.min(*first);
+            }
+            blocking
+        };
+        self.rescue(&blocking);
         let allowance = self.allowance();
         let limit = self.shared.config().cache_size;
         let others = self.shared.cache_used.load(Ordering::Relaxed).saturating_sub(self.counted_ram);
@@ -615,17 +698,6 @@ impl Torrent {
             true
         };
 
-        // Pieces a player is stopped in, with the first block it needs.
-        let blocking: HashMap<u32, u32> = {
-            let info = self.store.as_ref().expect("checked above").info();
-            let mut blocking = HashMap::new();
-            for (absolute, _, _) in self.streams.values().filter_map(|s| s.waiting.as_ref()) {
-                let block = ((absolute % info.piece_length as u64) / BLOCK as u64) as u32;
-                let first = blocking.entry(info.piece_of(*absolute)).or_insert(block);
-                *first = block.min(*first);
-            }
-            blocking
-        };
         let best = self
             .peers
             .values()
